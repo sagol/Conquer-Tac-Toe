@@ -199,7 +199,7 @@ export async function putMe(c: Context<App>) {
   const values: Record<string, unknown> = {};
   const devAccount = c.get('user').google_sub === null; // dev login finds its account by dev-<name> (4.3)
   for (const [key, v] of Object.entries(body)) {
-    if (key === 'handle' && typeof v === 'string' && !devAccount) values.handle = v;
+    if (key === 'handle' && typeof v === 'string' && v && !devAccount) values.handle = v;
     else if (key === 'locale' && LOCALES.includes(v as never)) values.locale = v;
     else if (Object.hasOwn(PREFS, key) && typeof v === 'boolean') values[PREFS[key as keyof typeof PREFS]] = +v;
     else return fail(c, 400, 'bad_request', `Bad setting: ${key.slice(0, 40)}`);

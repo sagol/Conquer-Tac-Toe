@@ -79,14 +79,14 @@ export const offerHandles = (db: D1Database, uid: number, handles: string[], exp
   ]);
 
 // The account's own settings (PUT /api/me), on a live account only, and a handle only while it is a live offer to this
-// account, checked in the same statement (D-27): otherwise null. A taken handle throws a UNIQUE error, and name follows
-// handle.
+// account, checked in the same statement (D-27): otherwise null. A pick leaves the offers live, so the account may pick
+// again among them until they expire, within HANDLE_LIMIT. A taken handle throws a UNIQUE error; name follows handle.
 const OFFERED =
   'AND EXISTS (SELECT 1 FROM handle_offers o WHERE o.user_id = users.id AND o.handle = ? AND o.expires_at > ?)';
 export function updateMe(db: D1Database, id: number, values: Partial<Prefs & { handle: string }>, now: number) {
-  const columns = { ...values, ...(values.handle && { name: values.handle }) };
+  const columns = { ...values, ...(values.handle !== undefined && { name: values.handle }) };
   const set = Object.keys(columns).map((key) => `${key} = ?`);
-  const offer = values.handle ? [values.handle, now] : [];
+  const offer = values.handle !== undefined ? [values.handle, now] : [];
   const query = `UPDATE users SET ${set} WHERE id = ? AND deleted_at IS NULL ${offer.length ? OFFERED : ''}`;
   return sql(db, `${query} RETURNING ${USER}`, ...Object.values(columns), id, ...offer).first<User>();
 }
