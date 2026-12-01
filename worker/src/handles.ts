@@ -9,18 +9,11 @@ export const NOUNS =
   `Acorn Anchor Arrow Atlas Badger Beacon Birch Bison Cedar Comet Condor Coral Crane Delta Dolphin Eagle Ember
   Falcon Fern Finch Fjord Fox Glacier Harbor Hawk Heron Island Lantern Lark Lynx Maple Meadow Meteor Orbit Otter
   Owl Panda Pebble Pine Planet Puffin Quasar Raven River Rocket Sparrow Summit Tiger Willow`.split(/\s+/);
-const BLOCKED = ['ass', 'cum', 'die', 'fag', 'gay', 'hoe', 'kkk', 'nazi', 'rape', 'sex', 'slut', 'tit'];
-const FORM = /^([A-Z][a-z]+)([A-Z][a-z]+)(\d{3})$/;
+export const BLOCKED = ['ass', 'cum', 'die', 'fag', 'gay', 'hoe', 'kkk', 'nazi', 'rape', 'sex', 'slut', 'tit'];
 
 export const u32 = () => crypto.getRandomValues(new Uint32Array(1))[0];
 const pick = (list: string[]) => list[u32() % list.length];
 const blocked = (handle: string) => BLOCKED.some((word) => handle.toLowerCase().includes(word));
-
-// True for a handle this generator could have offered: listed words, three digits, no blocked word.
-export function isOffered(handle: string) {
-  const m = FORM.exec(handle);
-  return !!m && ADJECTIVES.includes(m[1]) && NOUNS.includes(m[2]) && !blocked(handle);
-}
 
 export function generate(): string {
   const digits = String(u32() % 1000).padStart(3, '0');

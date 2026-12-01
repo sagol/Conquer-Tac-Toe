@@ -116,6 +116,7 @@ app.get('/ws/game/:id', (c) => {
 const steps = [
   async (env: Env) => log('cron_sessions', { deleted: await db.expire(env.DB, 'sessions', Date.now()) }),
   async (env: Env) => log('cron_flows', { deleted: await db.expire(env.DB, 'oauth_flows', Date.now()) }),
+  async (env: Env) => log('cron_offers', { deleted: await db.expire(env.DB, 'handle_offers', Date.now()) }),
 ];
 async function scheduled(_: ScheduledController, env: Env) {
   const failed: Error[] = [];

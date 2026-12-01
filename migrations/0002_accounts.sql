@@ -12,12 +12,22 @@ ALTER TABLE users ADD COLUMN age_checked_at INTEGER;
 ALTER TABLE users ADD COLUMN public_boards INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE users ADD COLUMN show_online INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN messages INTEGER NOT NULL DEFAULT 1;
+-- Provenance an earlier version cannot forge (D-26): a session counts only when an M5.1 sign-in wrote it with
+-- gated = 1, and no account row is inserted without its gate time. The 542b345 inserts name neither column, so a
+-- callback of that version that finishes after this file, however late, creates no account and no usable session.
+ALTER TABLE sessions ADD COLUMN gated INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER users_age_checked BEFORE INSERT ON users WHEN NEW.age_checked_at IS NULL
+  BEGIN SELECT RAISE(ABORT, 'age_checked_at required'); END;
 
 -- One row per eligible gate answer: the OAuth state's SHA-256 and its expiry, nothing else (D-26).
 CREATE TABLE oauth_flows (id_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
 CREATE TABLE blocks (
   user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY (user_id, blocked_id));
+-- The five handles GET /api/handles last offered an account, each for 10 minutes; a rename needs a live one (D-27).
+CREATE TABLE handle_offers (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, handle TEXT NOT NULL,
+  expires_at INTEGER NOT NULL, PRIMARY KEY (user_id, handle));
 
 -- Ratings per variant; rating_log keeps one sequence per user and pool across every variant (section 8).
 DROP TABLE rating_log;

@@ -4,7 +4,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { base64url, createRemoteJWKSet, jwtVerify } from 'jose';
 import { JWT, verifyAccess } from './admin.ts';
 import * as db from './db.ts';
-import { generate, isOffered, u32 } from './handles.ts';
+import { generate, u32 } from './handles.ts';
 import { fail, log, readJson } from './http.ts';
 import type { App } from './index.ts';
 import { settings } from './settings.ts';
@@ -13,7 +13,7 @@ import { settings } from './settings.ts';
 // cookie; D1 holds only its SHA-256, so there is no signing key (4.5).
 const LIFE = 30 * 86_400_000; // absolute from sign-in, never extended (ASVS 3.3.2)
 const COOKIE = { prefix: 'host', httpOnly: true, sameSite: 'Lax' } as const; // Secure, Path=/, no Domain
-const FLOW = 600_000; // an eligible gate answer's OAuth flow: the state cookie and its flow record (D-26)
+const TEN_MINUTES = 600_000; // an OAuth flow's state cookie and flow record (D-26), and a handle offer (D-27)
 const googleKeys = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
 const enc = new TextEncoder();
 
@@ -89,8 +89,8 @@ export async function googleStart(c: Context<App>) {
   const id = c.env.GOOGLE_CLIENT_ID;
   if (!id) return fail(c, 503, 'unavailable', 'Google sign-in is not configured');
   const [state, verifier] = [random(), random()];
-  await db.addFlow(c.env.DB, await hashOf(state), Date.now() + FLOW);
-  setCookie(c, 'oauth', `${state}.${verifier}`, { ...COOKIE, maxAge: FLOW / 1000 });
+  await db.addFlow(c.env.DB, await hashOf(state), Date.now() + TEN_MINUTES);
+  setCookie(c, 'oauth', `${state}.${verifier}`, { ...COOKIE, maxAge: TEN_MINUTES / 1000 });
   const query = new URLSearchParams({ client_id: id, response_type: 'code', scope: 'openid', state });
   query.set('redirect_uri', callbackUrl(c));
   query.set('code_challenge', base64url.encode(new Uint8Array(await sha256(verifier))));
@@ -182,26 +182,34 @@ export async function logout(c: Context<App>) {
   return c.body(null, 204);
 }
 
-// GET /api/handles: five generated handles to pick from (D-27), under its own per-user limit (4.5).
-export const handles = (c: Context<App>) => c.json({ handles: Array.from({ length: 5 }, generate) });
+// GET /api/handles: five distinct generated handles, this account's only offers for 10 minutes (D-27), under its own
+// per-user limit (4.5).
+export async function handles(c: Context<App>) {
+  const offered = new Set<string>();
+  while (offered.size < 5) offered.add(generate());
+  await db.offerHandles(c.env.DB, c.get('user').id, [...offered], Date.now() + TEN_MINUTES);
+  return c.json({ handles: [...offered] });
+}
 
 // PUT /api/me: the account's own settings, a partial map; every key known and every value valid, or nothing is
-// written. A handle must be one the generator offers; a taken one is 409.
+// written. A handle must be a live offer to this account (400 otherwise); a taken one is 409.
 const PREFS = { publicBoards: 'public_boards', showOnline: 'show_online', messages: 'messages' } as const;
 export async function putMe(c: Context<App>) {
   const body = (await readJson(c)) ?? {};
   const values: Record<string, unknown> = {};
   const devAccount = c.get('user').google_sub === null; // dev login finds its account by dev-<name> (4.3)
   for (const [key, v] of Object.entries(body)) {
-    if (key === 'handle' && typeof v === 'string' && isOffered(v) && !devAccount) values.handle = v;
+    if (key === 'handle' && typeof v === 'string' && !devAccount) values.handle = v;
     else if (key === 'locale' && LOCALES.includes(v as never)) values.locale = v;
     else if (Object.hasOwn(PREFS, key) && typeof v === 'boolean') values[PREFS[key as keyof typeof PREFS]] = +v;
     else return fail(c, 400, 'bad_request', `Bad setting: ${key.slice(0, 40)}`);
   }
   if (!Object.keys(values).length) return fail(c, 400, 'bad_request', 'Expected settings');
   const user = await db
-    .updateMe(c.env.DB, c.get('user').id, values)
+    .updateMe(c.env.DB, c.get('user').id, values, Date.now())
     .catch((err) => (db.isUnique(err) ? 0 : Promise.reject(err)));
   if (user === 0) return fail(c, 409, 'taken', 'Handle taken');
-  return user ? c.json(me(user)) : fail(c, 401, 'unauthorized', 'Sign in first'); // deleted meanwhile
+  // No row: the handle is no live offer to this account, or the account was deleted meanwhile.
+  if (!user && values.handle) return fail(c, 400, 'not_offered', 'Pick an offered handle');
+  return user ? c.json(me(user)) : fail(c, 401, 'unauthorized', 'Sign in first');
 }

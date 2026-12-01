@@ -1,4 +1,4 @@
-// All SQL (plan 5, "SQL"): plain statements, every value bound. No triggers and no upserts (4.3).
+// All SQL (plan 5, "SQL"): plain statements, every value bound. No upserts, and one trigger, 0002's age guard (4.3).
 type Status = { banned_until: number | null; deleted_at: number | null };
 // The account's own settings (M5.1): language and privacy (concept 8, 10.1).
 type Prefs = { locale: string | null; public_boards: number; show_online: number; messages: number };
@@ -10,14 +10,14 @@ const sql = (db: D1Database, query: string, ...values: unknown[]) => db.prepare(
 const USER =
   'id, handle, created_at, google_sub, banned_until, deleted_at, locale, public_boards, show_online, messages';
 const SESSION = `SELECT ${USER.replace(/\w+/g, 'u.$&')}, s.id_hash, s.expires_at
-  FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = ? AND u.age_checked_at IS NOT NULL`;
-const ADD_SESSION = 'INSERT INTO sessions (id_hash, user_id, expires_at) VALUES (?, ?, ?)';
+  FROM sessions s JOIN users u ON u.id = s.user_id
+  WHERE s.id_hash = ? AND s.gated = 1 AND u.age_checked_at IS NOT NULL`;
+// gated = 1: a session only an M5.1 sign-in writes (D-26; 0002 defaults the column to 0).
+const ADD_SESSION = 'INSERT INTO sessions (id_hash, user_id, expires_at, gated) VALUES (?, ?, ?, 1)';
 // D-27: no email and no Google name; name holds the handle. Every account is created by a gated sign-in (D-26).
 const ADD_USER = `INSERT INTO users (id, google_sub, handle, name, created_at, age_checked_at) VALUES (?, ?, ?, ?, ?, ?)
   RETURNING ${USER}`;
-// A known account's first gated sign-in: first any session an ungated sign-in left (an old version during the
-// rollout), then the gate time, set once and kept.
-const UNGATED = 'DELETE FROM sessions WHERE user_id = ?1 AND (SELECT age_checked_at FROM users WHERE id = ?1) IS NULL';
+// A known account's first gated sign-in sets the gate time once; later ones keep it.
 const GATED = 'UPDATE users SET age_checked_at = ? WHERE id = ? AND age_checked_at IS NULL';
 const SCRUB = `UPDATE users SET google_sub = NULL, email = NULL, age_checked_at = NULL, locale = NULL, public_boards = 0,
   show_online = 0, messages = 0, handle = 'deleted-' || id, name = 'deleted-' || id WHERE id = ?`;
@@ -33,15 +33,10 @@ export const endSession = (db: D1Database, hash: string) => sql(db, 'DELETE FROM
 // A sign-in's new session, in one batch with the deletion of the one the browser presented ('' when none) and the
 // account's gate time (GATED).
 export const swapSession = (db: D1Database, old: string, hash: string, uid: number, now: number, expires: number) =>
-  db.batch([
-    endSession(db, old),
-    sql(db, UNGATED, uid),
-    sql(db, GATED, now, uid),
-    sql(db, ADD_SESSION, hash, uid, expires),
-  ]);
+  db.batch([endSession(db, old), sql(db, GATED, now, uid), sql(db, ADD_SESSION, hash, uid, expires)]);
 
-// The cron's expiry of sessions and flow records (4.1).
-export const expire = async (db: D1Database, table: 'sessions' | 'oauth_flows', now: number) =>
+// The cron's expiry of sessions, flow records and handle offers (4.1).
+export const expire = async (db: D1Database, table: 'sessions' | 'oauth_flows' | 'handle_offers', now: number) =>
   (await sql(db, `DELETE FROM ${table} WHERE expires_at <= ?`, now).run()).meta.changes;
 // D1 reports a constraint clash only in its error text.
 export const isUnique = (err: unknown) => /UNIQUE/.test(String(err));
@@ -52,14 +47,15 @@ export const addFlow = (db: D1Database, hash: string, expires: number) =>
 export const takeFlow = (db: D1Database, hash: string, now: number) =>
   sql(db, 'DELETE FROM oauth_flows WHERE id_hash = ? AND expires_at > ? RETURNING id_hash', hash, now).first();
 
-// D-25's data steps for one account, in order, as one transaction: its sessions, notifications and blocks, then the
-// identity and preferences. The room and Hub steps arrive with M6 and M7, the learning rows with the milestones that
-// add their tables, and the routes and the cron's resumption with M9 and M11.
+// D-25's data steps for one account, in order, as one transaction: its sessions, notifications, blocks and handle
+// offers, then the identity and preferences. The room and Hub steps arrive with M6 and M7, the learning rows with the
+// milestones that add their tables, and the routes and the cron's resumption with M9 and M11.
 export const deleteAccount = (db: D1Database, id: number) =>
   db.batch([
     sql(db, 'DELETE FROM sessions WHERE user_id = ?', id),
     sql(db, 'DELETE FROM notifications WHERE user_id = ?', id),
     sql(db, 'DELETE FROM blocks WHERE user_id = ?1 OR blocked_id = ?1', id),
+    sql(db, 'DELETE FROM handle_offers WHERE user_id = ?', id),
     sql(db, SCRUB, id),
   ]);
 
@@ -74,13 +70,25 @@ export const userByHandle = (db: D1Database, handle: string) =>
 export const addUser = (db: D1Database, id: number, sub: string | null, handle: string, now: number) =>
   sql(db, ADD_USER, id, sub, handle, handle, now, now).first<User>();
 
-// The account's own settings (PUT /api/me), on a live account only: no row is null, a taken handle throws a UNIQUE
-// error, and name follows handle (D-27).
-export function updateMe(db: D1Database, id: number, values: Partial<Prefs & { handle: string }>) {
+// GET /api/handles (D-27): the account's offers replaced by these, each live until `expires`.
+const OFFER = 'INSERT INTO handle_offers (user_id, handle, expires_at) VALUES (?, ?, ?)';
+export const offerHandles = (db: D1Database, uid: number, handles: string[], expires: number) =>
+  db.batch([
+    sql(db, 'DELETE FROM handle_offers WHERE user_id = ?', uid),
+    ...handles.map((h) => sql(db, OFFER, uid, h, expires)),
+  ]);
+
+// The account's own settings (PUT /api/me), on a live account only, and a handle only while it is a live offer to this
+// account, checked in the same statement (D-27): otherwise null. A taken handle throws a UNIQUE error, and name follows
+// handle.
+const OFFERED =
+  'AND EXISTS (SELECT 1 FROM handle_offers o WHERE o.user_id = users.id AND o.handle = ? AND o.expires_at > ?)';
+export function updateMe(db: D1Database, id: number, values: Partial<Prefs & { handle: string }>, now: number) {
   const columns = { ...values, ...(values.handle && { name: values.handle }) };
   const set = Object.keys(columns).map((key) => `${key} = ?`);
-  const query = `UPDATE users SET ${set} WHERE id = ? AND deleted_at IS NULL RETURNING ${USER}`;
-  return sql(db, query, ...Object.values(columns), id).first<User>();
+  const offer = values.handle ? [values.handle, now] : [];
+  const query = `UPDATE users SET ${set} WHERE id = ? AND deleted_at IS NULL ${offer.length ? OFFERED : ''}`;
+  return sql(db, `${query} RETURNING ${USER}`, ...Object.values(columns), id, ...offer).first<User>();
 }
 
 const ROWS = 'SELECT key, value FROM settings';
