@@ -1,8 +1,10 @@
+import { LOCALES } from 'engine/protocol';
 import type { Context, Next } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { base64url, createRemoteJWKSet, jwtVerify } from 'jose';
 import { JWT, verifyAccess } from './admin.ts';
 import * as db from './db.ts';
+import { generate, isOffered } from './handles.ts';
 import { fail, log, readJson } from './http.ts';
 import type { App } from './index.ts';
 import { settings } from './settings.ts';
@@ -11,11 +13,9 @@ import { settings } from './settings.ts';
 // cookie; D1 holds only its SHA-256, so there is no signing key (4.5).
 const LIFE = 30 * 86_400_000; // absolute from sign-in, never extended (ASVS 3.3.2)
 const COOKIE = { prefix: 'host', httpOnly: true, sameSite: 'Lax' } as const; // Secure, Path=/, no Domain
+const FLOW = 600_000; // an eligible gate answer's OAuth flow: the state cookie and its flow record (D-26)
 const googleKeys = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
 const enc = new TextEncoder();
-// Removed from names: controls, format characters (bidi overrides among them), private-use and unassigned code
-// points. Whitespace, ZWNJ and ZWJ stay: some scripts and emoji sequences need the joiners.
-const CONTROL = /[^\P{C}\s\u200c\u200d]/gu;
 
 const random = () => base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
 const sha256 = (text: string) => crypto.subtle.digest('SHA-256', enc.encode(text));
@@ -27,8 +27,11 @@ const isBanned = (u: db.User) => (u.banned_until ?? 0) > Date.now();
 const banned = (c: Context<App>, u: db.User) => fail(c, 403, 'banned', 'Banned', { until: u.banned_until });
 const callbackUrl = (c: Context<App>) => `${new URL(c.req.url).origin}/api/auth/google/callback`;
 
-// The caller's own allow-listed fields and nothing else (S-05).
-export const me = (u: db.User) => ({ id: u.id, handle: u.handle, name: u.name, createdAt: u.created_at });
+// The caller's own allow-listed fields and nothing else (S-05), its settings included.
+export const me = (u: db.User) => {
+  const [publicBoards, showOnline, messages] = [u.public_boards, u.show_online, u.messages].map(Boolean);
+  return { id: u.id, handle: u.handle, createdAt: u.created_at, locale: u.locale, publicBoards, showOnline, messages };
+};
 
 // Routes that need a session: 401 when it is missing, expired or its user deleted.
 export async function session(c: Context<App>, next: Next) {
@@ -50,36 +53,54 @@ export const notBanned = async (c: Context<App>, next: Next) => (isBanned(c.var.
 async function signIn(c: Context<App>, uid: number) {
   const old = getCookie(c, 'sid', 'host');
   const sid = random();
-  await db.swapSession(c.env.DB, old ? await hashOf(old) : '', await hashOf(sid), uid, Date.now() + LIFE);
+  await db.swapSession(c.env.DB, old ? await hashOf(old) : '', await hashOf(sid), uid, Date.now(), Date.now() + LIFE);
   setCookie(c, 'sid', sid, { ...COOKIE, maxAge: LIFE / 1000 });
 }
 
 // A new user with a random id below 2^53 (4.3). A UNIQUE clash on the id or the handle retries with new values, at
 // most five times; one on google_sub (two callbacks raced) returns the row the other wrote.
-async function create(d1: D1Database, u: db.NewUser, handle: (i: number) => string) {
+async function create(d1: D1Database, sub: string | null, handle: () => string) {
   for (let i = 0; i < 5; i++) {
     try {
-      return await db.addUser(d1, (u32() & 0x1fffff) * 2 ** 32 + u32() || 1, handle(i), u, Date.now());
+      return await db.addUser(d1, (u32() & 0x1fffff) * 2 ** 32 + u32() || 1, sub, handle(), Date.now());
     } catch (err) {
       if (!/UNIQUE/.test(String(err))) throw err;
-      if (u.google_sub && /google_sub/.test(String(err))) return db.userBySub(d1, u.google_sub);
+      if (sub && /google_sub/.test(String(err))) return db.userBySub(d1, sub);
     }
   }
   return null;
 }
 
-// GET /api/auth/google: state and a PKCE verifier in a 10-minute cookie, then Google's consent screen.
+// Eligible when the month of the 13th birthday is before the current UTC month (D-26). Months count from year 0.
+export const eligible = (month: number, year: number, now = new Date()) =>
+  (year + 13) * 12 + month < now.getUTCFullYear() * 12 + now.getUTCMonth() + 1;
+const under13 = (c: Context<App>) => fail(c, 403, 'under_13', 'Not available under 13');
+
+// POST /api/auth/google {month, year}: the age gate (D-26, M5.1 task 1). The answer is never logged or stored. An
+// under-13 answer, or a browser blocked by one, gets the 24-hour block cookie and no flow. An eligible answer gets the
+// state and PKCE verifier in a 10-minute cookie, its flow record, and Google's consent URL for the client to open.
 export async function googleStart(c: Context<App>) {
+  const { month, year } = (await readJson(c)) ?? {};
+  if (!Number.isInteger(month) || !Number.isInteger(year) || (month as number) < 1 || (month as number) > 12)
+    return fail(c, 400, 'bad_request', 'Expected a month and a year');
+  if (getCookie(c, 'agegate', 'host') || !eligible(month as number, year as number)) {
+    setCookie(c, 'agegate', '1', { ...COOKIE, maxAge: 86_400 });
+    return under13(c);
+  }
   const id = c.env.GOOGLE_CLIENT_ID;
   if (!id) return fail(c, 503, 'unavailable', 'Google sign-in is not configured');
   const [state, verifier] = [random(), random()];
-  setCookie(c, 'oauth', `${state}.${verifier}`, { ...COOKIE, maxAge: 600 });
-  const query = new URLSearchParams({ client_id: id, response_type: 'code', scope: 'openid email profile', state });
+  await db.addFlow(c.env.DB, await hashOf(state), Date.now() + FLOW);
+  setCookie(c, 'oauth', `${state}.${verifier}`, { ...COOKIE, maxAge: FLOW / 1000 });
+  const query = new URLSearchParams({ client_id: id, response_type: 'code', scope: 'openid', state });
   query.set('redirect_uri', callbackUrl(c));
   query.set('code_challenge', base64url.encode(new Uint8Array(await sha256(verifier))));
   query.set('code_challenge_method', 'S256');
-  return c.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${query}`);
+  return c.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${query}` });
 }
+
+// GET /api/auth/google no longer starts a flow: every sign-in answers the gate first.
+export const toGate = (c: Context<App>) => c.redirect('/?auth=age');
 
 // Refusals go to fixed same-origin paths only (A-24, ASVS 5.1.5); a ban's reason never travels in a URL.
 function refuse(c: Context<App>, reason: string, until?: number | null) {
@@ -101,8 +122,7 @@ async function googleClaims(c: Context<App>, code: string, verifier: string) {
   if (typeof token !== 'string') return;
   const issuer = ['https://accounts.google.com', 'accounts.google.com'];
   const { payload: p } = await jwtVerify(token, googleKeys, { ...JWT, issuer, audience: clientId });
-  const text = (v: unknown) => (typeof v === 'string' ? v : '');
-  return text(p.sub) ? { google_sub: text(p.sub), email: text(p.email) || null, name: text(p.name) } : undefined;
+  return typeof p.sub === 'string' && p.sub ? p.sub : undefined; // the subject alone (D-27)
 }
 
 // GET /api/auth/google/callback. The state cookie is cleared on every outcome; state and code must each appear once.
@@ -111,25 +131,15 @@ export async function googleCallback(c: Context<App>) {
   const [given, code] = [c.req.queries('state') ?? [], c.req.queries('code') ?? []];
   const stateOk = verifier && given.length === 1 && timingSafe(enc.encode(state), enc.encode(given[0]));
   if (!stateOk || c.req.query('error') !== undefined) return refuse(c, 'state');
-  const claims = code.length === 1 ? await googleClaims(c, code[0], verifier).catch(() => undefined) : undefined;
-  if (!claims) return refuse(c, 'token');
-  let user = await db.userBySub(c.env.DB, claims.google_sub); // D-25: a deleted account counts as absent
+  // The flow record, consumed once before the exchange and any write: no record, no sign-in (D-26).
+  if (!(await db.takeFlow(c.env.DB, await hashOf(state), Date.now()))) return refuse(c, 'age');
+  const sub = code.length === 1 ? await googleClaims(c, code[0], verifier).catch(() => undefined) : undefined;
+  if (!sub) return refuse(c, 'token');
+  let user = await db.userBySub(c.env.DB, sub); // D-25: a deleted account counts as absent
   if (user && isBanned(user)) return refuse(c, 'banned', user.banned_until);
   if (!user && !(await settings(c.env.DB)).registrations) return refuse(c, 'closed'); // S-08
   const created = !user;
-  // The name without CONTROL characters, whitespace collapsed, at most 32 characters. The handle (A-23): the name
-  // NFKD-folded, lowercased, and only ASCII a-z and 0-9 kept (combining marks go with the rest), so no other script
-  // and no cross-script lookalike survives; 3 to 20 of them, or with fewer "player". "player" and every retry after a
-  // clash put six random digits after the first 14, so clashes stay rare however many names share a base. Never the
-  // email.
-  const name =
-    [...claims.name.replace(CONTROL, '').replace(/\s+/g, ' ').trim()].slice(0, 32).join('').trim() || 'Player';
-  const folded = name.normalize('NFKD').toLowerCase();
-  const ascii = folded.replace(/[^a-z0-9]/g, '');
-  const base = ascii.length >= 3 ? ascii.slice(0, 20) : '';
-  const handle = (i: number) =>
-    base && !i ? base : (base || 'player').slice(0, 14) + String(u32() % 1e6).padStart(6, '0');
-  user ??= await create(c.env.DB, { ...claims, name }, handle);
+  user ??= await create(c.env.DB, sub, generate);
   if (!user) return refuse(c, 'failed');
   await signIn(c, user.id);
   log('signin', { uid: user.id, created });
@@ -153,8 +163,7 @@ export async function devLogin(c: Context<App>) {
   const name = (await readJson(c))?.name;
   if (typeof name !== 'string' || !/^[a-z0-9]{1,20}$/.test(name)) return fail(c, 400, 'bad_request', 'Bad name');
   const find = () => db.userByHandle(c.env.DB, `dev-${name}`);
-  const dev = { google_sub: null, email: null, name };
-  const user = (await find()) ?? (await create(c.env.DB, dev, () => `dev-${name}`)) ?? (await find());
+  const user = (await find()) ?? (await create(c.env.DB, null, () => `dev-${name}`)) ?? (await find());
   if (!user || user.google_sub !== null || user.deleted_at !== null) return fail(c, 403, 'forbidden', 'Forbidden');
   if (isBanned(user)) return banned(c, user);
   await signIn(c, user.id);
@@ -173,4 +182,28 @@ export async function logout(c: Context<App>) {
   deleteCookie(c, 'sid', COOKIE);
   log('logout', { uid });
   return c.body(null, 204);
+}
+
+// GET /api/handles: five generated handles to pick from (D-27), under its own per-user limit (4.5).
+export const handles = (c: Context<App>) => c.json({ handles: Array.from({ length: 5 }, generate) });
+
+// PUT /api/me: the account's own settings, a partial map; every key known and every value valid, or nothing is
+// written. A handle must be one the generator offers; a taken one is 409.
+const PREFS = { publicBoards: 'public_boards', showOnline: 'show_online', messages: 'messages' } as const;
+export async function putMe(c: Context<App>) {
+  const body = (await readJson(c)) ?? {};
+  const values: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(body)) {
+    if (key === 'handle' && typeof v === 'string' && isOffered(v))
+      Object.assign(values, { handle: v, name: v }); // D-27
+    else if (key === 'locale' && LOCALES.includes(v as never)) values.locale = v;
+    else if (Object.hasOwn(PREFS, key) && typeof v === 'boolean') values[PREFS[key as keyof typeof PREFS]] = +v;
+    else return fail(c, 400, 'bad_request', `Bad setting: ${key.slice(0, 40)}`);
+  }
+  if (!Object.keys(values).length) return fail(c, 400, 'bad_request', 'Expected settings');
+  const user = await db.updateMe(c.env.DB, c.get('user').id, values).catch((err) => {
+    if (/UNIQUE/.test(String(err))) return null;
+    throw err;
+  });
+  return user ? c.json(me(user)) : fail(c, 409, 'taken', 'Handle taken');
 }
