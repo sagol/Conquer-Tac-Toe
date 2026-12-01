@@ -128,7 +128,9 @@ export async function googleCallback(c: Context<App>) {
   const stateOk = verifier && given.length === 1 && timingSafe(enc.encode(state), enc.encode(given[0]));
   if (!stateOk || c.req.query('error') !== undefined) return refuse(c, 'state');
   // The flow record, consumed once before the exchange and any write: no record, no sign-in (D-26).
-  if (!(await db.takeFlow(c.env.DB, await hashOf(state), Date.now()))) return refuse(c, 'age');
+  // A browser that has since answered under 13 finishes no earlier flow.
+  if (getCookie(c, 'agegate', 'host') || !(await db.takeFlow(c.env.DB, await hashOf(state), Date.now())))
+    return refuse(c, 'age');
   const sub = code.length === 1 ? await googleClaims(c, code[0], verifier).catch(() => undefined) : undefined;
   if (!sub) return refuse(c, 'token');
   let user = await db.userBySub(c.env.DB, sub); // D-25: a deleted account counts as absent
@@ -189,9 +191,9 @@ const PREFS = { publicBoards: 'public_boards', showOnline: 'show_online', messag
 export async function putMe(c: Context<App>) {
   const body = (await readJson(c)) ?? {};
   const values: Record<string, unknown> = {};
+  const devAccount = c.get('user').google_sub === null; // dev login finds its account by dev-<name> (4.3)
   for (const [key, v] of Object.entries(body)) {
-    if (key === 'handle' && typeof v === 'string' && isOffered(v))
-      Object.assign(values, { handle: v, name: v }); // D-27
+    if (key === 'handle' && typeof v === 'string' && isOffered(v) && !devAccount) values.handle = v;
     else if (key === 'locale' && LOCALES.includes(v as never)) values.locale = v;
     else if (Object.hasOwn(PREFS, key) && typeof v === 'boolean') values[PREFS[key as keyof typeof PREFS]] = +v;
     else return fail(c, 400, 'bad_request', `Bad setting: ${key.slice(0, 40)}`);
@@ -199,6 +201,7 @@ export async function putMe(c: Context<App>) {
   if (!Object.keys(values).length) return fail(c, 400, 'bad_request', 'Expected settings');
   const user = await db
     .updateMe(c.env.DB, c.get('user').id, values)
-    .catch((err) => (db.isUnique(err) ? null : Promise.reject(err)));
-  return user ? c.json(me(user)) : fail(c, 409, 'taken', 'Handle taken');
+    .catch((err) => (db.isUnique(err) ? 0 : Promise.reject(err)));
+  if (user === 0) return fail(c, 409, 'taken', 'Handle taken');
+  return user ? c.json(me(user)) : fail(c, 401, 'unauthorized', 'Sign in first'); // deleted meanwhile
 }

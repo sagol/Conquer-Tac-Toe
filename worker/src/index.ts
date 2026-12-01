@@ -116,11 +116,6 @@ app.get('/ws/game/:id', (c) => {
 const steps = [
   async (env: Env) => log('cron_sessions', { deleted: await db.expire(env.DB, 'sessions', Date.now()) }),
   async (env: Env) => log('cron_flows', { deleted: await db.expire(env.DB, 'oauth_flows', Date.now()) }),
-  async (env: Env) => {
-    const ids = await db.unfinishedDeletions(env.DB);
-    for (const { id } of ids) await db.deleteAccount(env.DB, id); // D-25
-    log('cron_deletions', { finished: ids.length });
-  },
 ];
 async function scheduled(_: ScheduledController, env: Env) {
   const failed: Error[] = [];
