@@ -4,7 +4,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { base64url, createRemoteJWKSet, jwtVerify } from 'jose';
 import { JWT, verifyAccess } from './admin.ts';
 import * as db from './db.ts';
-import { generate, isOffered } from './handles.ts';
+import { generate, isOffered, u32 } from './handles.ts';
 import { fail, log, readJson } from './http.ts';
 import type { App } from './index.ts';
 import { settings } from './settings.ts';
@@ -21,7 +21,6 @@ const random = () => base64url.encode(crypto.getRandomValues(new Uint8Array(32))
 const sha256 = (text: string) => crypto.subtle.digest('SHA-256', enc.encode(text));
 const hashOf = async (sid: string) =>
   Array.from(new Uint8Array(await sha256(sid)), (b) => b.toString(16).padStart(2, '0')).join('');
-const u32 = () => crypto.getRandomValues(new Uint32Array(1))[0];
 const timingSafe = (a: Uint8Array, b: Uint8Array) => a.length === b.length && crypto.subtle.timingSafeEqual(a, b);
 const isBanned = (u: db.User) => (u.banned_until ?? 0) > Date.now();
 const banned = (c: Context<App>, u: db.User) => fail(c, 403, 'banned', 'Banned', { until: u.banned_until });
@@ -64,7 +63,7 @@ async function create(d1: D1Database, sub: string | null, handle: () => string) 
     try {
       return await db.addUser(d1, (u32() & 0x1fffff) * 2 ** 32 + u32() || 1, sub, handle(), Date.now());
     } catch (err) {
-      if (!/UNIQUE/.test(String(err))) throw err;
+      if (!db.isUnique(err)) throw err;
       if (sub && /google_sub/.test(String(err))) return db.userBySub(d1, sub);
     }
   }
@@ -74,18 +73,18 @@ async function create(d1: D1Database, sub: string | null, handle: () => string) 
 // Eligible when the month of the 13th birthday is before the current UTC month (D-26). Months count from year 0.
 export const eligible = (month: number, year: number, now = new Date()) =>
   (year + 13) * 12 + month < now.getUTCFullYear() * 12 + now.getUTCMonth() + 1;
-const under13 = (c: Context<App>) => fail(c, 403, 'under_13', 'Not available under 13');
 
 // POST /api/auth/google {month, year}: the age gate (D-26, M5.1 task 1). The answer is never logged or stored. An
 // under-13 answer, or a browser blocked by one, gets the 24-hour block cookie and no flow. An eligible answer gets the
 // state and PKCE verifier in a 10-minute cookie, its flow record, and Google's consent URL for the client to open.
 export async function googleStart(c: Context<App>) {
-  const { month, year } = (await readJson(c)) ?? {};
-  if (!Number.isInteger(month) || !Number.isInteger(year) || (month as number) < 1 || (month as number) > 12)
+  const { month, year } = ((await readJson(c)) ?? {}) as { month: number; year: number };
+  if (!Number.isInteger(month) || !Number.isInteger(year) || month < 1 || month > 12)
     return fail(c, 400, 'bad_request', 'Expected a month and a year');
-  if (getCookie(c, 'agegate', 'host') || !eligible(month as number, year as number)) {
-    setCookie(c, 'agegate', '1', { ...COOKIE, maxAge: 86_400 });
-    return under13(c);
+  const blocked = !!getCookie(c, 'agegate', 'host'); // one 24-hour block, never extended by a retry
+  if (blocked || !eligible(month, year)) {
+    if (!blocked) setCookie(c, 'agegate', '1', { ...COOKIE, maxAge: 86_400 });
+    return fail(c, 403, 'under_13', 'Not available under 13');
   }
   const id = c.env.GOOGLE_CLIENT_ID;
   if (!id) return fail(c, 503, 'unavailable', 'Google sign-in is not configured');
@@ -98,9 +97,6 @@ export async function googleStart(c: Context<App>) {
   query.set('code_challenge_method', 'S256');
   return c.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${query}` });
 }
-
-// GET /api/auth/google no longer starts a flow: every sign-in answers the gate first.
-export const toGate = (c: Context<App>) => c.redirect('/?auth=age');
 
 // Refusals go to fixed same-origin paths only (A-24, ASVS 5.1.5); a ban's reason never travels in a URL.
 function refuse(c: Context<App>, reason: string, until?: number | null) {
@@ -201,9 +197,8 @@ export async function putMe(c: Context<App>) {
     else return fail(c, 400, 'bad_request', `Bad setting: ${key.slice(0, 40)}`);
   }
   if (!Object.keys(values).length) return fail(c, 400, 'bad_request', 'Expected settings');
-  const user = await db.updateMe(c.env.DB, c.get('user').id, values).catch((err) => {
-    if (/UNIQUE/.test(String(err))) return null;
-    throw err;
-  });
+  const user = await db
+    .updateMe(c.env.DB, c.get('user').id, values)
+    .catch((err) => (db.isUnique(err) ? null : Promise.reject(err)));
   return user ? c.json(me(user)) : fail(c, 409, 'taken', 'Handle taken');
 }

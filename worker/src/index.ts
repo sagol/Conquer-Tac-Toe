@@ -81,13 +81,13 @@ app.use('/api/auth/*', except('/api/auth/logout', ipLimit('AUTH_LIMIT')));
 app.use('/api/*', except(UNGATED, gate), signedIn('API_LIMIT'));
 app.use('/ws/*', except(unrouted, upgradeOnly, ipLimit('WS_IP_LIMIT')), gate, signedIn('WS_USER_LIMIT'));
 
-app.get('/api/auth/google', auth.toGate);
+app.get('/api/auth/google', (c) => c.redirect('/?auth=age')); // no flow: every sign-in answers the gate first
 app.post('/api/auth/google', auth.googleStart);
 app.get('/api/auth/google/callback', auth.googleCallback);
 app.post('/api/auth/dev', auth.devOnly, auth.devLogin);
 app.post('/api/auth/logout', auth.session, userLimit('API_LIMIT'), auth.logout);
 app.get('/api/me', (c) => c.json(auth.me(c.get('user'))));
-app.put('/api/me', auth.putMe);
+app.put('/api/me', userLimit('HANDLE_LIMIT'), auth.putMe); // renames as well as rerolls (4.5)
 app.get('/api/handles', userLimit('HANDLE_LIMIT'), auth.handles);
 
 // Upgrades (spec 2.3): the object gets the user and session expiry in headers that replace any client value; it has
@@ -114,9 +114,13 @@ app.get('/ws/game/:id', (c) => {
 // The daily cron (4.1), a list of steps. Every step runs; each failure is logged, and one error after the last step
 // makes the invocation show as failed.
 const steps = [
-  async (env: Env) => log('cron_sessions', { deleted: await db.expireSessions(env.DB, Date.now()) }),
-  async (env: Env) => log('cron_flows', { deleted: await db.expireFlows(env.DB, Date.now()) }),
-  async (env: Env) => log('cron_deletions', { finished: await db.finishDeletions(env.DB) }), // D-25
+  async (env: Env) => log('cron_sessions', { deleted: await db.expire(env.DB, 'sessions', Date.now()) }),
+  async (env: Env) => log('cron_flows', { deleted: await db.expire(env.DB, 'oauth_flows', Date.now()) }),
+  async (env: Env) => {
+    const ids = await db.unfinishedDeletions(env.DB);
+    for (const { id } of ids) await db.deleteAccount(env.DB, id); // D-25
+    log('cron_deletions', { finished: ids.length });
+  },
 ];
 async function scheduled(_: ScheduledController, env: Env) {
   const failed: Error[] = [];

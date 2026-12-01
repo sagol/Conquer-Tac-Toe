@@ -12,7 +12,8 @@ export const NOUNS =
 const BLOCKED = ['ass', 'cum', 'die', 'fag', 'gay', 'hoe', 'kkk', 'nazi', 'rape', 'sex', 'slut', 'tit'];
 const FORM = /^([A-Z][a-z]+)([A-Z][a-z]+)(\d{3})$/;
 
-const pick = (list: string[]) => list[crypto.getRandomValues(new Uint32Array(1))[0] % list.length];
+export const u32 = () => crypto.getRandomValues(new Uint32Array(1))[0];
+const pick = (list: string[]) => list[u32() % list.length];
 const blocked = (handle: string) => BLOCKED.some((word) => handle.toLowerCase().includes(word));
 
 // True for a handle this generator could have offered: listed words, three digits, no blocked word.
@@ -22,7 +23,7 @@ export function isOffered(handle: string) {
 }
 
 export function generate(): string {
-  const digits = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000).padStart(3, '0');
+  const digits = String(u32() % 1000).padStart(3, '0');
   const handle = pick(ADJECTIVES) + pick(NOUNS) + digits;
   return blocked(handle) ? generate() : handle;
 }

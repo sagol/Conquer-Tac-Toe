@@ -1,7 +1,7 @@
 // All SQL (plan 5, "SQL"): plain statements, every value bound. No triggers and no upserts (4.3).
 type Status = { banned_until: number | null; deleted_at: number | null };
 // The account's own settings (M5.1): language and privacy (concept 8, 10.1).
-export type Prefs = { locale: string | null; public_boards: number; show_online: number; messages: number };
+type Prefs = { locale: string | null; public_boards: number; show_online: number; messages: number };
 export type User = { id: number; handle: string; created_at: number; google_sub: string | null } & Status & Prefs;
 export type Session = User & { id_hash: string; expires_at: number };
 export type Row = { key: string; value: string };
@@ -32,10 +32,11 @@ export const swapSession = (db: D1Database, old: string, hash: string, uid: numb
     sql(db, ADD_SESSION, hash, uid, expires),
   ]);
 
-export const expireSessions = async (db: D1Database, now: number) =>
-  (await sql(db, 'DELETE FROM sessions WHERE expires_at <= ?', now).run()).meta.changes;
-export const expireFlows = async (db: D1Database, now: number) =>
-  (await sql(db, 'DELETE FROM oauth_flows WHERE expires_at <= ?', now).run()).meta.changes;
+// The cron's expiry of sessions and flow records (4.1).
+export const expire = async (db: D1Database, table: 'sessions' | 'oauth_flows', now: number) =>
+  (await sql(db, `DELETE FROM ${table} WHERE expires_at <= ?`, now).run()).meta.changes;
+// D1 reports a constraint clash only in its error text.
+export const isUnique = (err: unknown) => /UNIQUE/.test(String(err));
 
 // One eligible gate answer (D-26): written by the gate, consumed once by the callback before the code exchange.
 export const addFlow = (db: D1Database, hash: string, expires: number) =>
@@ -43,21 +44,28 @@ export const addFlow = (db: D1Database, hash: string, expires: number) =>
 export const takeFlow = (db: D1Database, hash: string, now: number) =>
   sql(db, 'DELETE FROM oauth_flows WHERE id_hash = ? AND expires_at > ? RETURNING id_hash', hash, now).first();
 
-// D-25's data steps for every account whose deletion has not finished (deleted_at set, handle not yet deleted-<id>),
-// in order, as one transaction: its sessions, notifications and blocks, then the identity and preferences. The room
-// and Hub steps arrive with M6 and M7, and the learning rows with the milestones that add their tables.
-const PENDING = "SELECT id FROM users WHERE deleted_at IS NOT NULL AND handle <> 'deleted-' || id";
-export const finishDeletions = async (db: D1Database) =>
+// D-25's data steps for one account, in order, as one transaction: its sessions, notifications and blocks, then the
+// identity and preferences. The room and Hub steps arrive with M6 and M7, and the learning rows with the milestones
+// that add their tables. The cron finishes every deletion that has not run to the end (deleted_at set, handle not yet
+// deleted-<id>).
+export const unfinishedDeletions = async (db: D1Database) =>
   (
-    await db.batch([
-      db.prepare(`DELETE FROM sessions WHERE user_id IN (${PENDING})`),
-      db.prepare(`DELETE FROM notifications WHERE user_id IN (${PENDING})`),
-      db.prepare(`DELETE FROM blocks WHERE user_id IN (${PENDING}) OR blocked_id IN (${PENDING})`),
-      db.prepare(`UPDATE users SET google_sub = NULL, email = NULL, age_checked_at = NULL, locale = NULL,
-        public_boards = 0, show_online = 0, messages = 0, handle = 'deleted-' || id, name = 'deleted-' || id
-        WHERE id IN (${PENDING})`),
-    ])
-  ).at(-1)?.meta.changes ?? 0;
+    await db
+      .prepare("SELECT id FROM users WHERE deleted_at IS NOT NULL AND handle <> 'deleted-' || id")
+      .all<{ id: number }>()
+  ).results;
+export const deleteAccount = (db: D1Database, id: number) =>
+  db.batch([
+    sql(db, 'DELETE FROM sessions WHERE user_id = ?', id),
+    sql(db, 'DELETE FROM notifications WHERE user_id = ?', id),
+    sql(db, 'DELETE FROM blocks WHERE user_id = ?1 OR blocked_id = ?1', id),
+    sql(
+      db,
+      `UPDATE users SET google_sub = NULL, email = NULL, age_checked_at = NULL, locale = NULL, public_boards = 0,
+      show_online = 0, messages = 0, handle = 'deleted-' || id, name = 'deleted-' || id WHERE id = ?`,
+      id,
+    ),
+  ]);
 
 // D-25: a deleted account gives up its Google subject, so the same Google account signs up afresh. One round trip:
 // the release, then the read of the live row.
@@ -73,13 +81,8 @@ export const addUser = (db: D1Database, id: number, sub: string | null, handle: 
 // The account's own settings (PUT /api/me): the caller names the columns from its fixed list; a taken handle throws
 // a UNIQUE error.
 export function updateMe(db: D1Database, id: number, values: Record<string, unknown>) {
-  const assign = Object.keys(values).map((key) => `${key} = ?`);
-  return sql(
-    db,
-    `UPDATE users SET ${assign} WHERE id = ? RETURNING ${USER}`,
-    ...Object.values(values),
-    id,
-  ).first<User>();
+  const set = Object.keys(values).map((key) => `${key} = ?`);
+  return sql(db, `UPDATE users SET ${set} WHERE id = ? RETURNING ${USER}`, ...Object.values(values), id).first<User>();
 }
 
 const ROWS = 'SELECT key, value FROM settings';
