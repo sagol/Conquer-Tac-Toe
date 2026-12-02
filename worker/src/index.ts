@@ -6,7 +6,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { except } from 'hono/combine';
 import { matchedRoutes, routePath } from 'hono/route';
 import { access, isAdmin } from './admin.ts';
-import { devLogin, devOnly, googleCallback, googleStart, logout, me, notBanned, session } from './auth.ts';
+import * as auth from './auth.ts';
 import * as db from './db.ts';
 import { fail, limit, log } from './http.ts';
 import { getSettings, putSettings, settings } from './settings.ts';
@@ -15,7 +15,7 @@ export { Hub } from './hub.ts';
 export { GameRoom } from './room.ts';
 
 export type App = { Bindings: Env; Variables: { user: db.Session; admin: string } };
-export type Limit = 'AUTH_LIMIT' | 'API_LIMIT' | 'WS_IP_LIMIT' | 'WS_USER_LIMIT';
+export type Limit = 'AUTH_LIMIT' | 'API_LIMIT' | 'WS_IP_LIMIT' | 'WS_USER_LIMIT' | 'HANDLE_LIMIT';
 
 const ipLimit = (name: Limit) => limit(name, (c) => c.req.header('cf-connecting-ip') ?? 'local');
 const userLimit = (name: Limit) => limit(name, (c) => String(c.get('user').id));
@@ -74,18 +74,21 @@ app.on('GET', ['/admin', '/admin/*'], access, (c) => c.env.ASSETS.fetch(c.req.ra
 const unrouted = (c: Context<App>) => !matchedRoutes(c).some((route) => route.method !== 'ALL');
 const UNGATED = ['/api/health', '/api/admin/*', '/api/auth/logout'];
 const EXEMPT = [...UNGATED, '/api/auth/google', '/api/auth/google/callback', '/api/auth/dev'];
-const signedIn = (name: Limit) => except([...EXEMPT, unrouted], session, notBanned, userLimit(name));
+const signedIn = (name: Limit) => except([...EXEMPT, unrouted], auth.session, auth.notBanned, userLimit(name));
 const upgradeOnly = async (c: Context<App>, next: Next) =>
   isUpgrade(c) ? next() : fail(c, 426, 'upgrade_required', 'Expected a WebSocket upgrade');
 app.use('/api/auth/*', except('/api/auth/logout', ipLimit('AUTH_LIMIT')));
 app.use('/api/*', except(UNGATED, gate), signedIn('API_LIMIT'));
 app.use('/ws/*', except(unrouted, upgradeOnly, ipLimit('WS_IP_LIMIT')), gate, signedIn('WS_USER_LIMIT'));
 
-app.get('/api/auth/google', googleStart);
-app.get('/api/auth/google/callback', googleCallback);
-app.post('/api/auth/dev', devOnly, devLogin);
-app.post('/api/auth/logout', session, userLimit('API_LIMIT'), logout);
-app.get('/api/me', (c) => c.json(me(c.get('user'))));
+app.get('/api/auth/google', (c) => c.redirect('/?auth=age')); // no flow: every sign-in answers the gate first
+app.post('/api/auth/google', auth.googleStart);
+app.get('/api/auth/google/callback', auth.googleCallback);
+app.post('/api/auth/dev', auth.devOnly, auth.devLogin);
+app.post('/api/auth/logout', auth.session, userLimit('API_LIMIT'), auth.logout);
+app.get('/api/me', (c) => c.json(auth.me(c.get('user'))));
+app.put('/api/me', userLimit('HANDLE_LIMIT'), auth.putMe); // renames as well as rerolls (4.5)
+app.get('/api/handles', userLimit('HANDLE_LIMIT'), auth.handles);
 
 // Upgrades (spec 2.3): the object gets the user and session expiry in headers that replace any client value; it has
 // no public route. Its answer, a 101 or a refusal, is copied with the object's headers so the global no-store can
@@ -108,9 +111,13 @@ app.get('/ws/game/:id', (c) => {
   return forward(c, c.env.ROOMS.get(id));
 });
 
-// The daily cron (task 8), a list of steps: M11 adds the D-25 resumption (A-2). Every step runs; each failure is
-// logged, and one error after the last step makes the invocation show as failed.
-const steps = [async (env: Env) => log('cron_sessions', { deleted: await db.expireSessions(env.DB, Date.now()) })];
+// The daily cron (4.1), a list of steps. Every step runs; each failure is logged, and one error after the last step
+// makes the invocation show as failed.
+const steps = [
+  async (env: Env) => log('cron_sessions', { deleted: await db.expire(env.DB, 'sessions', Date.now()) }),
+  async (env: Env) => log('cron_flows', { deleted: await db.expire(env.DB, 'oauth_flows', Date.now()) }),
+  async (env: Env) => log('cron_offers', { deleted: await db.expire(env.DB, 'handle_offers', Date.now()) }),
+];
 async function scheduled(_: ScheduledController, env: Env) {
   const failed: Error[] = [];
   for (const step of steps) await step(env).catch((err) => failed.push(err));

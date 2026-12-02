@@ -2,6 +2,7 @@
 import type { Opts, Outcome, Seat } from './game.ts';
 
 export const MOVE = /^[A-Za-z0-9:+-]{1,12}$/; // a move name (6.0)
+export const LOCALES = ['en', 'es', 'uk', 'ru'] as const; // the site's languages (D-28)
 
 type Status = 'open' | 'active' | 'done' | 'aborted' | 'cancelled';
 type Clocks = readonly [number, number]; // ms left per seat when the message left
