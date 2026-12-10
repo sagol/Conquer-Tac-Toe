@@ -393,9 +393,10 @@ export class GameRoom extends DurableObject<Env> {
     return r.clock === 'live' ? (byId.get(r.variant)?.clock ?? RELAXED) : RELAXED;
   }
 
-  // The seat whose clock runs: only a human seat to move, and only once a move was played (8.1).
+  // The seat whose clock runs: only a human seat to move, and only once a move was played (8.1). A game that failed
+  // the wake check has no position; its clocks stop where they stood when it ends "Rules updated" (T18).
   private running(): Seat | null {
-    return (this.rec as Rec).since === null ? null : (this.pos.turn() as Seat);
+    return (this.rec as Rec).since === null || this.broken ? null : (this.pos.turn() as Seat);
   }
 
   botSeat(): Seat | null {
