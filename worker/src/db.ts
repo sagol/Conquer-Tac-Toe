@@ -107,3 +107,21 @@ export const writeSettings = (db: D1Database, values: Record<string, unknown>, a
   ]);
 
 export const ping = async (db: D1Database) => db.prepare('SELECT 1').first();
+
+// The seats' display (M6, B-26): handle, message setting and the newest ratings row in the game's pool and variant up to
+// a season, which the room seeds when it is older (section 8).
+export type Shown = {
+  id: number;
+  handle: string;
+  messages: number;
+  r: number | null;
+  rd: number;
+  vol: number;
+  season: number;
+};
+const SHOWN = `SELECT u.id, u.handle, u.messages, r.r, r.rd, r.vol, r.season FROM users u
+  LEFT JOIN ratings r ON r.user_id = u.id AND r.pool = ?2 AND r.variant = ?3 AND r.season = (SELECT MAX(season)
+    FROM ratings WHERE user_id = u.id AND pool = ?2 AND variant = ?3 AND season <= ?4)
+  WHERE u.id IN (SELECT value FROM json_each(?1))`;
+export const shown = async (db: D1Database, ids: number[], pool: string, variant: string, season: number) =>
+  (await sql(db, SHOWN, JSON.stringify(ids), pool, variant, season).all<Shown>()).results;

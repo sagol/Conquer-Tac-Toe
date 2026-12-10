@@ -8,7 +8,7 @@ import { matchedRoutes, routePath } from 'hono/route';
 import { access, isAdmin } from './admin.ts';
 import * as auth from './auth.ts';
 import * as db from './db.ts';
-import { fail, limit, log } from './http.ts';
+import { errorFields, fail, limit, log } from './http.ts';
 import { getSettings, putSettings, settings } from './settings.ts';
 
 export { Hub } from './hub.ts';
@@ -28,7 +28,6 @@ async function gate(c: Context<App>, next: Next) {
 
 // One 404 and one error handler (task 8, ASVS 7.4.1): the most specific matched route pattern, never the URL, so an
 // error in a scoped middleware names the route it served, and a generic 500 with the ray id.
-const errorFields = (err: Error) => ({ name: err.name, message: String(err.message).slice(0, 200) });
 const app = new Hono<App>().notFound((c) => fail(c, 404, 'not_found', 'Not found'));
 app.onError((err, c) => {
   const ray = c.req.header('cf-ray') ?? 'local';

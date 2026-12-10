@@ -9,6 +9,10 @@ import type { App, Limit } from './index.ts';
 export const log = (event: string, fields: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ event, ...fields }));
 
+// An error as log fields: its name and the start of its message, never a stack or a body.
+export const errorFields = (err: unknown) =>
+  err instanceof Error ? { name: err.name, message: String(err.message).slice(0, 200) } : { name: 'unknown' };
+
 // One error shape (plan 5): {error, message}, plus `until` for a ban (A-22).
 export const fail = (c: Context, status: ContentfulStatusCode, error: string, message: string, extra = {}) =>
   c.json({ error, message, ...extra }, status);
