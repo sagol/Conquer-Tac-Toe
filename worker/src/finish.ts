@@ -2,7 +2,6 @@
 // D1. A game without a move updates its row if it has one and never inserts it (B-20); a game with moves is written by
 // one read, one computation and one batch, guard rows first, at most five times in one call.
 import type { Seat } from 'engine/game';
-import { byId } from 'engine/games';
 import { DAY } from 'engine/play';
 import { BOT_RD, current, idle, rate, seasonOf } from 'engine/rating';
 import * as db from './db.ts';
@@ -15,8 +14,6 @@ type End = NonNullable<Rec['end']>;
 type Applied = { state: 'applied' | 'lost'; deltas?: Deltas; written: boolean };
 
 const side = (s: Seat | null) => (s === null ? null : s === 0 ? 'p1' : 'p2');
-// The level's display rating, which rates a bot game and is stored with it (B-36).
-export const botRating = (r: Rec) => (r.level && byId.get(r.variant)?.levels[r.level - 1]?.rating) || null;
 
 export async function apply(d1: D1Database, r: Rec, now: () => number): Promise<Applied> {
   const end = r.end as End;
@@ -69,7 +66,7 @@ function compute(d1: D1Database, r: Rec, end: End, game: db.Game, seats: db.Seat
     const p = { ...s, ...(fresh && zero), ...current(s, season) };
     return { ...p, rd: s.r === null ? p.rd : idle(p, (at - s.last_at) / DAY).rd, insert: fresh };
   };
-  const bot = botRating(r);
+  const bot = r.rating;
   const deltas: Deltas = [null, null];
   const writes = [db.insert(d1, 'game_ends', { game_id: r.id })];
   const rows: D1PreparedStatement[] = [];
@@ -125,10 +122,8 @@ function compute(d1: D1Database, r: Rec, end: End, game: db.Game, seats: db.Seat
   writes.push(
     game.status === null ? db.insert(d1, 'games', { ...id, ...columns }) : db.update(d1, 'games', columns, id),
   );
-  // One notification per human seat of a finished game, none for a deleted account (B-25).
+  // One notification per human seat of a finished game, none for an account deleted by the batch's commit (B-25).
   const data = JSON.stringify({ game: r.id, result, reason });
-  for (const s of seats)
-    if (done && s.deleted_at === null)
-      rows.push(db.insert(d1, 'notifications', { user_id: s.id, kind: 'ended', data, created_at: t }));
+  for (const s of seats) if (done) rows.push(db.notify(d1, s.id, 'ended', data, t));
   return { deltas, writes: [...writes, ...rows] };
 }

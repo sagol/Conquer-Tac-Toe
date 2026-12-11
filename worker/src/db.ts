@@ -148,7 +148,7 @@ export type Game = {
   p2_delta: number | null;
   pair: number;
 };
-const GAME = `WITH near AS (SELECT ended_at FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp'
+const GAME = `WITH near AS MATERIALIZED (SELECT ended_at FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp'
     AND ended_at > ?4 - ?5 AND ended_at < ?4 + ?5 AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2)))
   SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
   (SELECT MAX(n) FROM (SELECT (SELECT COUNT(*) FROM near WHERE ended_at >= s.at AND ended_at < s.at + ?5) AS n
@@ -177,6 +177,16 @@ export async function zeroEnd(db: D1Database, row: Record<string, unknown>, id: 
 }
 
 // The result batch's statements (section 8, step 3), every value bound; no upserts.
+// A notification only for an account not deleted when the batch commits (B-25: D-25 deletes them in one batch).
+export const notify = (db: D1Database, user: number, kind: string, data: string, at: number) =>
+  sql(
+    db,
+    'INSERT INTO notifications (user_id, kind, data, created_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1 AND deleted_at IS NULL)',
+    user,
+    kind,
+    data,
+    at,
+  );
 export const insert = (db: D1Database, table: string, row: Record<string, unknown>) =>
   sql(
     db,

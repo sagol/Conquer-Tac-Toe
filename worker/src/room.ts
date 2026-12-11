@@ -6,7 +6,7 @@ import { parseRoom, type RoomOut, type Status } from 'engine/protocol';
 import { current, START, seasonOf } from 'engine/rating';
 import { botTurn } from './bot.ts';
 import * as db from './db.ts';
-import { apply, botRating, type Deltas } from './finish.ts';
+import { apply, type Deltas } from './finish.ts';
 import { errorFields, log } from './http.ts';
 
 // GameRoom (plan 4.1, 4.2; M6 design note), one per game and the only authority on its board, clocks and result. It
@@ -52,6 +52,7 @@ export interface Rec extends Omit<Init, 'status'> {
   since: { seat: Seat; at: number } | null; // the running human clock; null when none runs (B-13)
   bot: { at: number | null; tries: number; reply: { seq: number; move: string; fallback: boolean } | null };
   fallback: boolean; // a step-5 reply was played: unrated (P:136)
+  rating: number | null; // the level's display rating at creation: shown, rates the game, stored with it (B-36)
   end: {
     result: Result;
     endedBy: Seat | null; // the seat whose own abort or cancel ended the game
@@ -143,6 +144,7 @@ export class GameRoom extends DurableObject<Env> {
       ...empty,
       id: this.ctx.id.toString(),
       init: JSON.stringify(i),
+      rating: (i.level && byId.get(i.variant)?.levels[i.level - 1]?.rating) || null,
       activeAt,
       hub: null,
       moves: [],
@@ -433,8 +435,7 @@ export class GameRoom extends DurableObject<Env> {
     const player = (uid: number | null) => {
       if (uid === null) {
         if (r.mode !== 'bot' || !r.level) return null; // an open request's empty seat
-        const rating = botRating(r) ?? 0;
-        return { name: BOT_NAMES[r.level - 1], rating, level: r.level };
+        return { name: BOT_NAMES[r.level - 1], rating: r.rating ?? 0, level: r.level };
       }
       const row = shown.get(uid);
       const p = row ? current(row, season) : START;
