@@ -108,20 +108,83 @@ export const writeSettings = (db: D1Database, values: Record<string, unknown>, a
 
 export const ping = async (db: D1Database) => db.prepare('SELECT 1').first();
 
-// The seats' display (M6, B-26): handle, message setting and the newest ratings row in the game's pool and variant up to
-// a season, which the room seeds when it is older (section 8).
-export type Shown = {
+// The seats as the room reads them (M6, B-26; section 8): handle, message setting, account age and deletion, the
+// newest rating_log seq in the pool (any variant, 0 when none) and the newest ratings row of the pool and variant up
+// to a season, which the room seeds when it is older. The display and the result read share it.
+export type Seat = Rating & {
   id: number;
   handle: string;
   messages: number;
+  created_at: number;
+  deleted_at: number | null;
+  seq: number;
+  season: number;
+};
+export type Rating = {
   r: number | null;
   rd: number;
   vol: number;
-  season: number;
+  last_at: number;
+  games: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  streak: number;
+  best_streak: number;
 };
-const SHOWN = `SELECT u.id, u.handle, u.messages, r.r, r.rd, r.vol, r.season FROM users u
-  LEFT JOIN ratings r ON r.user_id = u.id AND r.pool = ?2 AND r.variant = ?3 AND r.season = (SELECT MAX(season)
+const SEATS = `SELECT u.id, u.handle, u.messages, u.created_at, u.deleted_at,
+  (SELECT COALESCE(MAX(seq), 0) FROM rating_log WHERE user_id = u.id AND pool = ?2) AS seq,
+  r.season, r.r, r.rd, r.vol, r.last_at, r.games, r.wins, r.losses, r.draws, r.streak, r.best_streak
+  FROM users u LEFT JOIN ratings r ON r.user_id = u.id AND r.pool = ?2 AND r.variant = ?3 AND r.season = (SELECT MAX(season)
     FROM ratings WHERE user_id = u.id AND pool = ?2 AND variant = ?3 AND season <= ?4)
   WHERE u.id IN (SELECT value FROM json_each(?1))`;
-export const shown = async (db: D1Database, ids: number[], pool: string, variant: string, season: number) =>
-  (await sql(db, SHOWN, JSON.stringify(ids), pool, variant, season).all<Shown>()).results;
+const seats = (db: D1Database, ids: (number | null)[], pool: string, variant: string, season: number) =>
+  sql(db, SEATS, JSON.stringify(ids.filter((id) => id !== null)), pool, variant, season);
+export const shown = async (...args: Parameters<typeof seats>) => (await seats(...args).all<Seat>()).results;
+
+// The game's side of the result read (section 8): its guard row, its games row (status null when there is none) and
+// the PvP pair's rated games that ended after `since` (B-28).
+export type Game = {
+  ended: number;
+  status: string | null;
+  p1_delta: number | null;
+  p2_delta: number | null;
+  pair: number;
+};
+const GAME = `SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
+  (SELECT COUNT(*) FROM games WHERE rated = 1 AND mode = 'pvp' AND ended_at > ?4 AND id != ?1
+    AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2))) AS pair
+  FROM (SELECT 1) LEFT JOIN games g ON g.id = ?1`;
+export const game = (db: D1Database, id: string, [p1, p2]: (number | null)[], since: number) =>
+  sql(db, GAME, id, p1, p2, since).first<Game>() as Promise<Game>;
+
+// One snapshot (section 8, step 1): the game and its seats in one batch.
+export async function resultRead(
+  db: D1Database,
+  id: string,
+  ids: (number | null)[],
+  pool: string,
+  variant: string,
+  season: number,
+  since: number,
+) {
+  const [g, s] = await db.batch([sql(db, GAME, id, ids[0], ids[1], since), seats(db, ids, pool, variant, season)]);
+  return { game: g.results[0] as Game, seats: s.results as Seat[] };
+}
+
+// The result batch's statements (section 8, step 3), every value bound; no upserts.
+export const insert = (db: D1Database, table: string, row: Record<string, unknown>) =>
+  sql(
+    db,
+    `INSERT INTO ${table} (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`,
+    ...Object.values(row),
+  );
+export const update = (db: D1Database, table: string, row: Record<string, unknown>, where: Record<string, unknown>) =>
+  sql(
+    db,
+    `UPDATE ${table} SET ${Object.keys(row).map((k) => `${k} = ?`)} WHERE ${Object.keys(where)
+      .map((k) => `${k} = ?`)
+      .join(' AND ')}`,
+    ...Object.values(row),
+    ...Object.values(where),
+  );

@@ -14,6 +14,7 @@ interface Game {
 export const START: Rating = Object.freeze({ r: 1500, rd: 350, vol: 0.06 });
 // A season's first row from the player's newest earlier one (section 8): halfway back to 1500, RD at least 150.
 export const seed = (p: Rating): Rating => ({ r: 1500 + (p.r - 1500) / 2, rd: Math.max(p.rd, 150), vol: p.vol });
+export const BOT_RD = 50; // a bot level's RD when a human is rated against its display rating (section 8)
 const TAU = 0.5;
 const SCALE = 173.7178;
 
