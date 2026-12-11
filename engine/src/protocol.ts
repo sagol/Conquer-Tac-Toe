@@ -5,8 +5,9 @@ export const MOVE = /^[A-Za-z0-9:+-]{1,12}$/; // a move name (6.0)
 export const LOCALES = ['en', 'es', 'uk', 'ru'] as const; // the site's languages (D-28)
 // Preset messages (D-31): ids only, shown in each reader's language; seats only, never viewers.
 export const PRESETS = ['good_luck', 'good_game', 'nice_move', 'thanks', 'oops', 'well_played'] as const;
+type Preset = (typeof PRESETS)[number];
 
-type Status = 'open' | 'active' | 'done' | 'aborted' | 'cancelled';
+export type Status = 'open' | 'active' | 'done' | 'aborted' | 'cancelled';
 type Clocks = readonly [number, number]; // ms left per seat when the message left
 interface Player {
   name: string;
@@ -49,7 +50,7 @@ export type RoomIn =
   | { t: 'resign' }
   | { t: 'abort' }
   | { t: 'rematch'; op: RematchOp }
-  | { t: 'say'; id: (typeof PRESETS)[number] };
+  | { t: 'say'; id: Preset };
 export type RoomOut =
   | {
       t: 'state';
@@ -67,7 +68,7 @@ export type RoomOut =
   | { t: 'ended'; result: Result }
   | { t: 'rematch'; op: RematchOp; by: Seat; game?: string } // game: the new id on accept
   | { t: 'viewers'; n: number }
-  | { t: 'said'; seat: Seat; id: (typeof PRESETS)[number] }
+  | { t: 'said'; seat: Seat; id: Preset }
   | Failure;
 export type HubIn = { t: 'hello'; queue?: Queue } | ({ t: 'queue' } & Queue) | { t: 'unqueue' };
 export type HubOut =
@@ -110,7 +111,7 @@ const ROOM: Types = {
   resign: {},
   abort: {},
   rematch: { op: (x) => REMATCH.includes(x as RematchOp) },
-  say: { id: (x) => PRESETS.includes(x as (typeof PRESETS)[number]) },
+  say: { id: (x) => PRESETS.includes(x as Preset) },
 };
 const HUB: Types = { hello: { queue: (x) => x === undefined || fits(x, queue) }, queue, unqueue: {} };
 

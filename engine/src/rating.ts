@@ -1,5 +1,5 @@
 // engine/src/rating.ts: Glicko-2 (Glickman, "Example of the Glicko-2 system") and seasons (section 8).
-interface Rating {
+export interface Rating {
   r: number;
   rd: number;
   vol: number;
