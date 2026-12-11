@@ -106,7 +106,11 @@ export class GameRoom extends DurableObject<Env> {
       const { pos, stop } = replay(v, r.opts, r.moves, true);
       const t = pos.turn();
       const bot = t === this.botSeat();
-      const turn = r.since ? !bot && r.since.seat === t : r.bot.at !== null ? bot : !r.moves.length;
+      const turn = r.since
+        ? !bot && r.since.seat === t && r.bot.at === null
+        : r.bot.at !== null
+          ? bot
+          : !r.moves.length;
       if (stop !== undefined || typeof t === 'object' || !turn) throw new RangeError('replay');
       this.pos = pos;
     } catch {
