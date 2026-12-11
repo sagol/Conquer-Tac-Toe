@@ -93,6 +93,8 @@ export class GameRoom extends DurableObject<Env> {
       return log('error', { source: 'room', kind: 'unreadable', ...errorFields(err) });
     }
     if (this.rec?.status === 'active') this.wake();
+    // No record: sockets accepted before rooms had one (M5) survive a code update; nothing may use them.
+    if (!this.rec) for (const ws of this.ctx.getWebSockets()) ws.close(1000, 'deleted');
   }
 
   // The wake check (P:140): the deployed rules must still accept the stored game, and the stored clock and bot must
@@ -254,12 +256,14 @@ export class GameRoom extends DurableObject<Env> {
 
   // Plays a legal move for the seat to move, a human's or the bot's reply (bot.ts): clocks (8.1), the move, then an
   // end or the next seat from turn(), so passes and extra moves need nothing special (P:128).
-  async play(m: Move, t: number) {
+  async play(m: Move, t: number, fallback = false) {
     const r = this.r;
     const seat = this.pos.turn() as Seat;
     const name = this.pos.name(m);
     this.pos.play(m); // the engine first: a throw here leaves the record as it was
     const next = this.pos.turn();
+    r.bot = { at: null, tries: 0, reply: null }; // a bot reply is used up only once the engine took it
+    r.fallback ||= fallback;
     const { incrementMs, capMs } = preset(r);
     r.left = this.clocks(t);
     r.left[seat] = Math.min(capMs, r.left[seat] + incrementMs);

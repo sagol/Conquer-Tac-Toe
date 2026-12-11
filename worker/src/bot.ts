@@ -30,10 +30,14 @@ export async function botTurn(room: GameRoom, now: number) {
   const reply = r.bot.reply;
   if (reply?.seq === seq) {
     const m = find(room.pos, reply.move);
-    if (m === undefined) return reply.fallback ? room.abort(null, now) : failed(new RangeError('reply rejected'));
-    r.fallback ||= reply.fallback;
-    r.bot = { at: null, tries: 0, reply: null };
-    return room.play(m, now);
+    try {
+      if (m === undefined) throw new RangeError('reply rejected');
+      return await room.play(m, now, reply.fallback);
+    } catch (err) {
+      if (!live()) throw err; // the move went in and a later step threw: the alarm's catch retries that
+      // A rejected or unplayable reply counts as a failed try, so a lasting fault ends in the fallback, then T19.
+      return reply.fallback ? room.abort(null, now) : failed(err);
+    }
   }
   if (r.bot.tries < 2) {
     // Step 2: count the try and leave a 30 s watchdog, durable before the module await (P:142).
