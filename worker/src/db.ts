@@ -1,4 +1,6 @@
 // All SQL (plan 5, "SQL"): plain statements, every value bound. No upserts, and one trigger, 0002's age guard (4.3).
+import { DAY } from 'engine/play';
+
 type Status = { banned_until: number | null; deleted_at: number | null };
 // The account's own settings (M5.1): language and privacy (concept 8, 10.1).
 type Prefs = { locale: string | null; public_boards: number; show_online: number; messages: number };
@@ -136,7 +138,8 @@ const seats = (db: D1Database, ids: (number | null)[], pool: string, variant: st
 export const shown = async (...args: Parameters<typeof seats>) => (await seats(...args).all<SeatRow>()).results;
 
 // The game's side of the result read (section 8): its guard row, its games row (status null when there is none) and,
-// for two human seats, the pair's rated PvP games that ended after `since` (B-28).
+// for two human seats, the pair's rated PvP games in the 24 h up to the game's end, inclusive (B-28): games that ended
+// later never count against it.
 export type Game = {
   ended: number;
   status: string | null;
@@ -146,7 +149,7 @@ export type Game = {
 };
 const GAME = `SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
   (SELECT COUNT(*) FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp' AND ended_at > ?4
-    AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2))) AS pair
+    AND ended_at <= ?5 AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2))) AS pair
   FROM (SELECT 1) LEFT JOIN games g ON g.id = ?1`;
 
 // One snapshot (section 8, step 1): the game and its seats, each seat's newest ratings row in any season.
@@ -156,9 +159,12 @@ export async function resultRead(
   ids: (number | null)[],
   pool: string,
   variant: string,
-  since: number,
+  at: number,
 ) {
-  const read = [sql(db, GAME, id, ids[0], ids[1], since), seats(db, ids, pool, variant, Number.MAX_SAFE_INTEGER)];
+  const read = [
+    sql(db, GAME, id, ids[0], ids[1], at - DAY, at),
+    seats(db, ids, pool, variant, Number.MAX_SAFE_INTEGER),
+  ];
   const [g, s] = await db.batch(read);
   return { game: g.results[0] as Game, seats: s.results as SeatRow[] };
 }

@@ -30,7 +30,7 @@ export async function apply(d1: D1Database, r: Rec, now: () => number): Promise<
   let error: unknown;
   for (let i = 0; i < 5; i++) {
     const t = now();
-    const { game, seats } = await db.resultRead(d1, r.id, r.seats, r.mode, r.variant, end.endedAt - DAY);
+    const { game, seats } = await db.resultRead(d1, r.id, r.seats, r.mode, r.variant, end.endedAt);
     if (game.ended) return { state: 'applied', deltas: [game.p1_delta, game.p2_delta], written: false };
     if (seats.length < r.seats.filter((u) => u !== null).length) return { state: 'lost', written: false }; // P:684
     // After a failed batch, an unchanged read means the error was no conflict (B-29): the result stays pending.
