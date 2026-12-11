@@ -3,7 +3,7 @@ import { BOT_NAMES, type Move, type Opts, type Position, type Seat } from 'engin
 import { byId } from 'engine/games';
 import { checkOpts, DAY, find, MAX_PLIES, RELAXED, replay } from 'engine/play';
 import { parseRoom, type RoomOut, type Status } from 'engine/protocol';
-import { type Rating, START, seasonOf, seed } from 'engine/rating';
+import { current, START, seasonOf } from 'engine/rating';
 import { botTurn } from './bot.ts';
 import * as db from './db.ts';
 import { apply, botRating, type Deltas } from './finish.ts';
@@ -15,7 +15,10 @@ import { errorFields, log } from './http.ts';
 const KEEP = 31 * DAY; // the final record's lifetime after the result (P:142)
 const FLOOR = 2_000; // an alarm run whose item threw or found its attempt in flight re-arms no earlier (section 4)
 // A lease (design section 4): the next attempt of a pending result or Hub report, 2 s doubling to 10 minutes, no limit.
-const backoff = (tries: number) => Math.min(FLOOR * 2 ** tries, 600_000);
+const lease = ({ tries }: { tries: number }, now: number) => ({
+  at: now + Math.min(FLOOR * 2 ** tries, 600_000),
+  tries: tries + 1,
+});
 const SOCKETS = 4; // per user and room (4.2 Sockets)
 const VIEWERS = 500;
 const VIEWER_REPORT = 5_000; // the Hub hears the viewer count at most this often (B-17)
@@ -78,10 +81,9 @@ export class GameRoom extends DurableObject<Env> {
   private buckets = new WeakMap<WebSocket, { n: number; at: number; drops: number }>(); // reset on wake (P:152)
   private viewerAt = Number.NEGATIVE_INFINITY;
   private viewerDue = false;
-  private shown?: Promise<Map<number, db.Seat>>; // the seats' display, one shared read at a time (B-26)
+  private shown?: Promise<Map<number, db.SeatRow>>; // the seats' display, one shared read at a time (B-26)
   private shownDone = false;
   private applying = false; // one application at a time (B-21)
-  private reporting = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -168,7 +170,7 @@ export class GameRoom extends DurableObject<Env> {
   // T24, the Hub's reconcile after a D1 restore (P:684): the finishing path again. True once the result is applied or
   // lost, and for a room with no result; false while an attempt is in flight or failed, and the Hub calls again.
   async reapply(): Promise<boolean> {
-    return !this.rec?.end || ((await this.finish(Date.now())) && this.rec?.end?.state !== 'pending');
+    return !this.rec?.end || this.finish(Date.now());
   }
 
   // An upgrade the Worker forwarded after its checks, with the user and the session's expiry in headers (index.ts).
@@ -247,13 +249,14 @@ export class GameRoom extends DurableObject<Env> {
     await run(() => this.viewerDue && start >= this.viewerAt + VIEWER_REPORT && this.reportViewers(start));
     await run(() => this.report(start));
     await run(() => this.purge(start));
-    if (this.applying || this.reporting) floor = start + FLOOR; // another event's attempt is still in flight
+    if (this.applying) floor = start + FLOOR; // another event's application is still in flight
     if (this.rec) await this.ctx.storage.setAlarm(Math.max(this.due(), floor));
   }
 
-  // T25: 31 days after the result, every socket closes and the room forgets the game; deleteAll() drops the alarm.
+  // T25: 31 days after the result, every socket closes and the room forgets the game; deleteAll() drops the alarm. A
+  // reconcile's application in flight finishes first (the floor re-arms).
   private async purge(now: number) {
-    if (!this.r.end?.purgeAt || now < this.r.end.purgeAt) return;
+    if (this.applying || !this.r.end?.purgeAt || now < this.r.end.purgeAt) return;
     for (const [ws] of this.sockets()) ws.close(1000, 'deleted');
     await this.ctx.storage.deleteAll();
     this.rec = undefined;
@@ -331,7 +334,7 @@ export class GameRoom extends DurableObject<Env> {
     this.viewerDue = false; // viewers leave at the end
     r.end = { result, endedBy, endedAt: t, state: 'pending', appliedAt: null, purgeAt: null };
     r.retry = { at: t + FLOOR, tries: 1 };
-    if (r.hub?.due === 'open') r.hub.due = null;
+    if (r.hub?.due === 'open') r.hub = { ...r.hub, due: null }; // a new slot, so an open report in flight clears nothing
   }
 
   private async ended() {
@@ -349,9 +352,8 @@ export class GameRoom extends DurableObject<Env> {
     if (this.applying) return false;
     this.applying = true;
     try {
-      const lease = r.retry;
-      if (end.state === 'pending' && lease && lease.at <= now) {
-        r.retry = { at: now + backoff(lease.tries), tries: lease.tries + 1 };
+      if (end.state === 'pending' && r.retry && r.retry.at <= now) {
+        r.retry = lease(r.retry, now);
         await this.save();
       }
       const out = await apply(this.env.DB, r, Date.now);
@@ -359,10 +361,11 @@ export class GameRoom extends DurableObject<Env> {
       if (!out.written && out.state === end.state && same) return true;
       const first = end.state === 'pending';
       const t = Date.now();
+      const { winner, reason } = end.result; // a lost result keeps no deltas, so a second reconcile finds it unchanged
       Object.assign(end, { state: out.state, appliedAt: t, purgeAt: end.purgeAt ?? t + KEEP });
-      if (out.state === 'applied') end.result = { ...end.result, deltas: out.deltas };
+      end.result = { winner, reason, ...(out.deltas && { deltas: out.deltas }) };
       r.retry = null;
-      r.hub = { due: 'end', at: t, tries: 0 };
+      r.hub = { due: 'end', at: now, tries: 0 }; // due at this event's time, so an alarm run sends it at once
       await this.save();
       if (out.deltas) this.broadcast({ t: 'ended', result: end.result }); // a zero-move or lost end has none to add
       if (first) for (const [ws, a] of this.sockets()) if (this.seat(a.uid) === null) ws.close(1000, 'game over');
@@ -375,31 +378,19 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  // The Hub item (B-16): the due report, under its lease; the acknowledgement clears the slot only if it still holds
-  // the report sent, so a newer one marked due meanwhile is still sent.
+  // The Hub item (B-16): the due report, under its lease; only the alarm sends it, so the lease is its guard. The
+  // acknowledgement clears the slot only if it still holds the report sent: a newer one replaces the slot object.
   private async report(now: number) {
     const r = this.r;
     const h = r.hub;
-    if (!h?.due || now < h.at || this.reporting) return;
-    const kind = h.due;
-    Object.assign(h, { at: now + backoff(h.tries), tries: h.tries + 1 });
+    if (!h?.due || now < h.at) return;
+    Object.assign(h, lease(h, now));
     await this.save();
-    this.reporting = true;
-    try {
-      const at = r.end?.appliedAt ?? r.createdAt;
-      const ok = await this.env.HUB.getByName('hub').report({
-        game: r.id,
-        kind,
-        variant: r.variant,
-        seats: r.seats,
-        at,
-      });
-      if (ok === true && r.hub === h && h.due === kind) {
-        h.due = null;
-        await this.save();
-      }
-    } finally {
-      this.reporting = false;
+    const at = r.end?.appliedAt ?? r.createdAt;
+    const sent = { game: r.id, kind: h.due, variant: r.variant, seats: r.seats, at };
+    if ((await this.env.HUB.getByName('hub').report(sent)) === true && r.hub === h) {
+      h.due = null;
+      await this.save();
     }
   }
 
@@ -425,7 +416,7 @@ export class GameRoom extends DurableObject<Env> {
 
   // A preset message (D-31): from a seat to the seats, never to viewers, between users whose messages are on.
   private async say(uid: number, seat: Seat, id: (RoomOut & { t: 'said' })['id']) {
-    const shown = await this.display().catch(() => new Map<number, db.Seat>()); // unknown settings send nothing
+    const shown = await this.display().catch(() => new Map<number, db.SeatRow>()); // unknown settings send nothing
     const on = (u: number) => shown.get(u)?.messages === 1; // the map holds the seats only
     if (on(uid)) this.broadcast({ t: 'said', seat, id }, (a) => on(a.uid));
   }
@@ -434,7 +425,7 @@ export class GameRoom extends DurableObject<Env> {
   private async state(fresh = false): Promise<RoomOut | undefined> {
     const shown = await this.display(fresh).catch((err) => {
       log('error', { source: 'room', kind: 'display', ...errorFields(err) });
-      return new Map<number, db.Seat>();
+      return new Map<number, db.SeatRow>();
     });
     const r = this.rec;
     if (!r) return;
@@ -446,7 +437,7 @@ export class GameRoom extends DurableObject<Env> {
         return { name: BOT_NAMES[r.level - 1], rating, level: r.level };
       }
       const row = shown.get(uid);
-      const p: Rating = row?.r == null ? START : row.season < season ? seed(row as Rating) : (row as Rating);
+      const p = row ? current(row, season) : START;
       return { name: row?.handle ?? '', rating: Math.round(p.r), ...(p.rd > 110 && { provisional: true }), uid };
     };
     const { variant, opts, moves, status } = r;
@@ -460,9 +451,8 @@ export class GameRoom extends DurableObject<Env> {
     const r = this.r;
     if (fresh && this.shownDone) this.shown = undefined;
     if (this.shown) return this.shown;
-    const ids = r.seats.filter((uid) => uid !== null);
     this.shownDone = false;
-    this.shown = db.shown(this.env.DB, ids, r.mode, r.variant, seasonOf(Date.now())).then(
+    this.shown = db.shown(this.env.DB, r.seats, r.mode, r.variant, seasonOf(Date.now())).then(
       (rows) => {
         this.shownDone = true;
         return new Map(rows.map((row) => [row.id, row]));

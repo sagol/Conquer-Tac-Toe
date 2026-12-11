@@ -110,27 +110,20 @@ export const ping = async (db: D1Database) => db.prepare('SELECT 1').first();
 
 // The seats as the room reads them (M6, B-26; section 8): handle, message setting, account age and deletion, the
 // newest rating_log seq in the pool (any variant, 0 when none) and the newest ratings row of the pool and variant up
-// to a season, which the room seeds when it is older. The display and the result read share it.
-export type Seat = Rating & {
+// to a season (any season for the result), which the room seeds when it is older. The display and the result share it.
+type Stats = Record<
+  'rd' | 'vol' | 'last_at' | 'games' | 'wins' | 'losses' | 'draws' | 'streak' | 'best_streak',
+  number
+>;
+export type SeatRow = Stats & {
   id: number;
   handle: string;
   messages: number;
   created_at: number;
   deleted_at: number | null;
   seq: number;
+  r: number | null; // null: no ratings row yet
   season: number;
-};
-export type Rating = {
-  r: number | null;
-  rd: number;
-  vol: number;
-  last_at: number;
-  games: number;
-  wins: number;
-  losses: number;
-  draws: number;
-  streak: number;
-  best_streak: number;
 };
 const SEATS = `SELECT u.id, u.handle, u.messages, u.created_at, u.deleted_at,
   (SELECT COALESCE(MAX(seq), 0) FROM rating_log WHERE user_id = u.id AND pool = ?2) AS seq,
@@ -140,10 +133,10 @@ const SEATS = `SELECT u.id, u.handle, u.messages, u.created_at, u.deleted_at,
   WHERE u.id IN (SELECT value FROM json_each(?1))`;
 const seats = (db: D1Database, ids: (number | null)[], pool: string, variant: string, season: number) =>
   sql(db, SEATS, JSON.stringify(ids.filter((id) => id !== null)), pool, variant, season);
-export const shown = async (...args: Parameters<typeof seats>) => (await seats(...args).all<Seat>()).results;
+export const shown = async (...args: Parameters<typeof seats>) => (await seats(...args).all<SeatRow>()).results;
 
-// The game's side of the result read (section 8): its guard row, its games row (status null when there is none) and
-// the PvP pair's rated games that ended after `since` (B-28).
+// The game's side of the result read (section 8): its guard row, its games row (status null when there is none) and,
+// for two human seats, the pair's rated PvP games that ended after `since` (B-28).
 export type Game = {
   ended: number;
   status: string | null;
@@ -152,24 +145,29 @@ export type Game = {
   pair: number;
 };
 const GAME = `SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
-  (SELECT COUNT(*) FROM games WHERE rated = 1 AND mode = 'pvp' AND ended_at > ?4 AND id != ?1
-    AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2))) AS pair
+  (SELECT COUNT(*) FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp' AND ended_at > ?4
+    AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2))) AS pair
   FROM (SELECT 1) LEFT JOIN games g ON g.id = ?1`;
-export const game = (db: D1Database, id: string, [p1, p2]: (number | null)[], since: number) =>
-  sql(db, GAME, id, p1, p2, since).first<Game>() as Promise<Game>;
 
-// One snapshot (section 8, step 1): the game and its seats in one batch.
+// One snapshot (section 8, step 1): the game and its seats, each seat's newest ratings row in any season.
 export async function resultRead(
   db: D1Database,
   id: string,
   ids: (number | null)[],
   pool: string,
   variant: string,
-  season: number,
   since: number,
 ) {
-  const [g, s] = await db.batch([sql(db, GAME, id, ids[0], ids[1], since), seats(db, ids, pool, variant, season)]);
-  return { game: g.results[0] as Game, seats: s.results as Seat[] };
+  const read = [sql(db, GAME, id, ids[0], ids[1], since), seats(db, ids, pool, variant, Number.MAX_SAFE_INTEGER)];
+  const [g, s] = await db.batch(read);
+  return { game: g.results[0] as Game, seats: s.results as SeatRow[] };
+}
+
+// A zero-move end (B-20): the conditional UPDATE and, in the same batch, the status it left.
+export async function zeroEnd(db: D1Database, row: Record<string, unknown>, id: string, from: string) {
+  const status = sql(db, 'SELECT status FROM games WHERE id = ?', id);
+  const [u, s] = await db.batch<{ status: string }>([update(db, 'games', row, { id, status: from }), status]);
+  return { changed: u.meta.changes > 0, status: s.results[0]?.status ?? null };
 }
 
 // The result batch's statements (section 8, step 3), every value bound; no upserts.
