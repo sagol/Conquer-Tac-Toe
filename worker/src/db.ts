@@ -141,6 +141,7 @@ export const shown = async (...args: Parameters<typeof seats>) => (await seats(.
 // for two human seats, the pair limit (B-28): the most rated PvP pair games already in one 24 h window that holds the
 // game's end. A window can always slide right to start at a game or at the end itself, so those are its only starts.
 // Applied in end order this is the count of the 24 h before the end; applied in any order no window passes five.
+// `near` is materialized and read through games_pair (migration 0003), so a result reads the pair's games only.
 export type Game = {
   ended: number;
   status: string | null;
