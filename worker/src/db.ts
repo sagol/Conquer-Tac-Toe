@@ -1,4 +1,6 @@
 // All SQL (plan 5, "SQL"): plain statements, every value bound. No upserts, and one trigger, 0002's age guard (4.3).
+import { DAY } from 'engine/play';
+
 type Status = { banned_until: number | null; deleted_at: number | null };
 // The account's own settings (M5.1): language and privacy (concept 8, 10.1).
 type Prefs = { locale: string | null; public_boards: number; show_online: number; messages: number };
@@ -108,20 +110,96 @@ export const writeSettings = (db: D1Database, values: Record<string, unknown>, a
 
 export const ping = async (db: D1Database) => db.prepare('SELECT 1').first();
 
-// The seats' display (M6, B-26): handle, message setting and the newest ratings row in the game's pool and variant up to
-// a season, which the room seeds when it is older (section 8).
-export type Shown = {
+// The seats as the room reads them (M6, B-26; section 8): handle, message setting, account age and deletion, the
+// newest rating_log seq in the pool (any variant, 0 when none) and the newest ratings row of the pool and variant up
+// to a season (any season for the result), which the room seeds when it is older. The display and the result share it.
+type Stats = Record<
+  'rd' | 'vol' | 'last_at' | 'games' | 'wins' | 'losses' | 'draws' | 'streak' | 'best_streak',
+  number
+>;
+export type SeatRow = Stats & {
   id: number;
   handle: string;
   messages: number;
-  r: number | null;
-  rd: number;
-  vol: number;
+  created_at: number;
+  deleted_at: number | null;
+  seq: number;
+  r: number | null; // null: no ratings row yet
   season: number;
 };
-const SHOWN = `SELECT u.id, u.handle, u.messages, r.r, r.rd, r.vol, r.season FROM users u
-  LEFT JOIN ratings r ON r.user_id = u.id AND r.pool = ?2 AND r.variant = ?3 AND r.season = (SELECT MAX(season)
+const SEATS = `SELECT u.id, u.handle, u.messages, u.created_at, u.deleted_at,
+  (SELECT COALESCE(MAX(seq), 0) FROM rating_log WHERE user_id = u.id AND pool = ?2) AS seq,
+  r.season, r.r, r.rd, r.vol, r.last_at, r.games, r.wins, r.losses, r.draws, r.streak, r.best_streak
+  FROM users u LEFT JOIN ratings r ON r.user_id = u.id AND r.pool = ?2 AND r.variant = ?3 AND r.season = (SELECT MAX(season)
     FROM ratings WHERE user_id = u.id AND pool = ?2 AND variant = ?3 AND season <= ?4)
   WHERE u.id IN (SELECT value FROM json_each(?1))`;
-export const shown = async (db: D1Database, ids: number[], pool: string, variant: string, season: number) =>
-  (await sql(db, SHOWN, JSON.stringify(ids), pool, variant, season).all<Shown>()).results;
+const seats = (db: D1Database, ids: (number | null)[], pool: string, variant: string, season: number) =>
+  sql(db, SEATS, JSON.stringify(ids.filter((id) => id !== null)), pool, variant, season);
+export const shown = async (...args: Parameters<typeof seats>) => (await seats(...args).all<SeatRow>()).results;
+
+// The game's side of the result read (section 8): its guard row, its games row (status null when there is none) and,
+// for two human seats, the pair limit (B-28): the most rated PvP pair games already in one 24 h window that holds the
+// game's end. A window can always slide right to start at a game or at the end itself, so those are its only starts.
+// Applied in end order this is the count of the 24 h before the end; applied in any order no window passes five.
+// `near` is materialized and read through games_pair (migration 0003), so a result reads the pair's games only.
+export type Game = {
+  ended: number;
+  status: string | null;
+  p1_delta: number | null;
+  p2_delta: number | null;
+  pair: number;
+};
+const GAME = `WITH near AS MATERIALIZED (SELECT ended_at FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp'
+    AND ended_at > ?4 - ?5 AND ended_at < ?4 + ?5 AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2)))
+  SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
+  (SELECT MAX(n) FROM (SELECT (SELECT COUNT(*) FROM near WHERE ended_at >= s.at AND ended_at < s.at + ?5) AS n
+    FROM (SELECT ?4 AS at UNION ALL SELECT ended_at FROM near WHERE ended_at <= ?4) s)) AS pair
+  FROM (SELECT 1) LEFT JOIN games g ON g.id = ?1`;
+
+// One snapshot (section 8, step 1): the game and its seats, each seat's newest ratings row in any season.
+export async function resultRead(
+  db: D1Database,
+  id: string,
+  ids: (number | null)[],
+  pool: string,
+  variant: string,
+  at: number,
+) {
+  const read = [sql(db, GAME, id, ids[0], ids[1], at, DAY), seats(db, ids, pool, variant, Number.MAX_SAFE_INTEGER)];
+  const [g, s] = await db.batch(read);
+  return { game: g.results[0] as Game, seats: s.results as SeatRow[] };
+}
+
+// A zero-move end (B-20): the conditional UPDATE and, in the same batch, the status it left.
+export async function zeroEnd(db: D1Database, row: Record<string, unknown>, id: string, from: string) {
+  const status = sql(db, 'SELECT status FROM games WHERE id = ?', id);
+  const [u, s] = await db.batch<{ status: string }>([update(db, 'games', row, { id, status: from }), status]);
+  return { changed: u.meta.changes > 0, status: s.results[0]?.status ?? null };
+}
+
+// The result batch's statements (section 8, step 3), every value bound; no upserts.
+// A notification only for an account not deleted when the batch commits (B-25: D-25 deletes them in one batch).
+export const notify = (db: D1Database, user: number, kind: string, data: string, at: number) =>
+  sql(
+    db,
+    'INSERT INTO notifications (user_id, kind, data, created_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1 AND deleted_at IS NULL)',
+    user,
+    kind,
+    data,
+    at,
+  );
+export const insert = (db: D1Database, table: string, row: Record<string, unknown>) =>
+  sql(
+    db,
+    `INSERT INTO ${table} (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`,
+    ...Object.values(row),
+  );
+export const update = (db: D1Database, table: string, row: Record<string, unknown>, where: Record<string, unknown>) =>
+  sql(
+    db,
+    `UPDATE ${table} SET ${Object.keys(row).map((k) => `${k} = ?`)} WHERE ${Object.keys(where)
+      .map((k) => `${k} = ?`)
+      .join(' AND ')}`,
+    ...Object.values(row),
+    ...Object.values(where),
+  );
