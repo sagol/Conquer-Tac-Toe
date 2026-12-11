@@ -1,5 +1,5 @@
 // engine/src/rating.ts: Glicko-2 (Glickman, "Example of the Glicko-2 system") and seasons (section 8).
-interface Rating {
+export interface Rating {
   r: number;
   rd: number;
   vol: number;
@@ -12,6 +12,8 @@ interface Game {
 }
 
 export const START: Rating = Object.freeze({ r: 1500, rd: 350, vol: 0.06 });
+// A season's first row from the player's newest earlier one (section 8): halfway back to 1500, RD at least 150.
+export const seed = (p: Rating): Rating => ({ r: 1500 + (p.r - 1500) / 2, rd: Math.max(p.rd, 150), vol: p.vol });
 const TAU = 0.5;
 const SCALE = 173.7178;
 
