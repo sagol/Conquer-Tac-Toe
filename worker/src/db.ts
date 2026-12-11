@@ -138,8 +138,9 @@ const seats = (db: D1Database, ids: (number | null)[], pool: string, variant: st
 export const shown = async (...args: Parameters<typeof seats>) => (await seats(...args).all<SeatRow>()).results;
 
 // The game's side of the result read (section 8): its guard row, its games row (status null when there is none) and,
-// for two human seats, the pair's rated PvP games in the 24 h up to the game's end, inclusive (B-28): games that ended
-// later never count against it.
+// for two human seats, the pair limit (B-28): the most rated PvP pair games already in one 24 h window that holds the
+// game's end. A window can always slide right to start at a game or at the end itself, so those are its only starts.
+// Applied in end order this is the count of the 24 h before the end; applied in any order no window passes five.
 export type Game = {
   ended: number;
   status: string | null;
@@ -147,9 +148,11 @@ export type Game = {
   p2_delta: number | null;
   pair: number;
 };
-const GAME = `SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
-  (SELECT COUNT(*) FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp' AND ended_at > ?4
-    AND ended_at <= ?5 AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2))) AS pair
+const GAME = `WITH near AS (SELECT ended_at FROM games WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL AND rated = 1 AND mode = 'pvp'
+    AND ended_at > ?4 - ?5 AND ended_at < ?4 + ?5 AND id != ?1 AND ((p1 = ?2 AND p2 = ?3) OR (p1 = ?3 AND p2 = ?2)))
+  SELECT EXISTS (SELECT 1 FROM game_ends WHERE game_id = ?1) AS ended, g.status, g.p1_delta, g.p2_delta,
+  (SELECT MAX(n) FROM (SELECT (SELECT COUNT(*) FROM near WHERE ended_at >= s.at AND ended_at < s.at + ?5) AS n
+    FROM (SELECT ?4 AS at UNION ALL SELECT ended_at FROM near WHERE ended_at <= ?4) s)) AS pair
   FROM (SELECT 1) LEFT JOIN games g ON g.id = ?1`;
 
 // One snapshot (section 8, step 1): the game and its seats, each seat's newest ratings row in any season.
@@ -161,10 +164,7 @@ export async function resultRead(
   variant: string,
   at: number,
 ) {
-  const read = [
-    sql(db, GAME, id, ids[0], ids[1], at - DAY, at),
-    seats(db, ids, pool, variant, Number.MAX_SAFE_INTEGER),
-  ];
+  const read = [sql(db, GAME, id, ids[0], ids[1], at, DAY), seats(db, ids, pool, variant, Number.MAX_SAFE_INTEGER)];
   const [g, s] = await db.batch(read);
   return { game: g.results[0] as Game, seats: s.results as SeatRow[] };
 }
