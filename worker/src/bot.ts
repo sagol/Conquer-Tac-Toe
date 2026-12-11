@@ -9,7 +9,8 @@ import type { GameRoom, Rec } from './room.ts';
 
 export async function botTurn(room: GameRoom, now: number) {
   const r = room.rec;
-  if (r?.status !== 'active' || r.bot.at === null || r.bot.at > now || room.pos.turn() !== room.botSeat()) return;
+  // A bot time exists only on the bot's turn (schedule(), the wake check), so no engine call is needed to know it.
+  if (r?.status !== 'active' || r.bot.at === null || r.bot.at > now) return;
   const v = byId.get(r.variant);
   if (!v || !r.level) return;
   const seq = r.moves.length;
@@ -29,8 +30,8 @@ export async function botTurn(room: GameRoom, now: number) {
   // Step 1: a reply stored for this move is played like a human move, at this invocation's time (P:141).
   const reply = r.bot.reply;
   if (reply?.seq === seq) {
-    const m = find(room.pos, reply.move);
     try {
+      const m = find(room.pos, reply.move); // an engine call: its throw is a failed try too
       if (m === undefined) throw new RangeError('reply rejected');
       return await room.play(m, now, reply.fallback);
     } catch (err) {

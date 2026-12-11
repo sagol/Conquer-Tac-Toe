@@ -399,7 +399,7 @@ export class GameRoom extends DurableObject<Env> {
     return [at(0), at(1)];
   }
 
-  botSeat(): Seat | null {
+  private botSeat(): Seat | null {
     return this.r.mode === 'bot' ? this.seat(null) : null;
   }
 
