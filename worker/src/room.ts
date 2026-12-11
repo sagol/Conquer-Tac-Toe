@@ -57,7 +57,10 @@ export interface Rec extends Omit<Init, 'status'> {
 const other = (s: Seat): Seat => (s === 0 ? 1 : 0);
 const preset = (g: Pick<Init, 'variant' | 'clock'>) =>
   g.clock === 'live' ? (byId.get(g.variant)?.clock ?? RELAXED) : RELAXED;
-const send = (ws: WebSocket, msg: RoomOut) => ws.send(JSON.stringify(msg));
+// A socket the same event already closed (an end, a revoke) gets nothing.
+const send = (ws: WebSocket, msg: RoomOut) => {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+};
 const fault = (ws: WebSocket, error: 'illegal' | 'forbidden' | 'rate', message: string) =>
   send(ws, { t: 'error', error, message });
 
@@ -68,7 +71,8 @@ export class GameRoom extends DurableObject<Env> {
   private buckets = new WeakMap<WebSocket, { n: number; at: number; drops: number }>(); // reset on wake (P:152)
   private viewerAt = Number.NEGATIVE_INFINITY;
   private viewerDue = false;
-  private shown?: Promise<Map<number, db.Shown>>; // the seats' display, one shared read per instance (B-26)
+  private shown?: Promise<Map<number, db.Shown>>; // the seats' display, one shared read at a time (B-26)
+  private shownDone = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -91,15 +95,19 @@ export class GameRoom extends DurableObject<Env> {
     if (this.rec?.status === 'active') this.wake();
   }
 
-  // The wake check (P:140): the deployed rules must still accept the stored game. Any throw counts as a failure.
+  // The wake check (P:140): the deployed rules must still accept the stored game, and the stored clock and bot must
+  // belong to the seat the replay says is to move. Any throw counts as a failure.
   private wake() {
     const r = this.r;
     try {
       const v = byId.get(r.variant);
-      if (!v) throw new RangeError('unknown variant');
-      checkOpts(v, r.opts);
+      if (!v || (r.mode === 'bot' && !r.level)) throw new RangeError('unknown variant or level');
+      r.opts = checkOpts(v, r.opts); // defaults for options added since, so the replays below agree
       const { pos, stop } = replay(v, r.opts, r.moves, true);
-      if (stop !== undefined || typeof pos.turn() === 'object') throw new RangeError('replay');
+      const t = pos.turn();
+      const bot = t === this.botSeat();
+      const turn = r.since ? !bot && r.since.seat === t : r.bot.at !== null ? bot : !r.moves.length;
+      if (stop !== undefined || typeof t === 'object' || !turn) throw new RangeError('replay');
       this.pos = pos;
     } catch {
       this.broken = true;
@@ -144,6 +152,7 @@ export class GameRoom extends DurableObject<Env> {
   // An upgrade the Worker forwarded after its checks, with the user and the session's expiry in headers (index.ts).
   async fetch(req: Request) {
     if (!this.rec) return Response.json({ error: 'not_found', message: 'No such game' }, { status: 404 });
+    if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 404 });
     const now = Date.now();
     await this.prelude(now);
     const uid = Number(req.headers.get('x-conquer-uid'));
@@ -152,7 +161,7 @@ export class GameRoom extends DurableObject<Env> {
     const viewer = this.seat(uid) === null;
     if (viewer && this.viewers() >= VIEWERS) return limit('Too many viewers');
     const res = accept(this.ctx, req);
-    if (viewer && res.status === 101) await this.viewersChanged(now);
+    if (viewer && !this.r.end) await this.viewersChanged(now); // after the end viewers only get the state (section 7)
     return res;
   }
 
@@ -244,13 +253,14 @@ export class GameRoom extends DurableObject<Env> {
   async play(m: Move, t: number) {
     const r = this.r;
     const seat = this.pos.turn() as Seat;
+    const name = this.pos.name(m);
+    this.pos.play(m); // the engine first: a throw here leaves the record as it was
+    const next = this.pos.turn();
     const { incrementMs, capMs } = preset(r);
     r.left = this.clocks(t);
     r.left[seat] = Math.min(capMs, r.left[seat] + incrementMs);
     r.since = null;
-    r.moves.push(this.pos.name(m));
-    this.pos.play(m);
-    const next = this.pos.turn();
+    r.moves.push(name);
     if (typeof next === 'object') this.close('done', { winner: next.winner, reason: next.reason }, null, t);
     else if (r.moves.length >= MAX_PLIES)
       this.close('done', { winner: null, reason: 'Move limit' }, null, t); // B-31
@@ -291,6 +301,7 @@ export class GameRoom extends DurableObject<Env> {
     r.since = null;
     r.bot.at = null;
     r.status = status;
+    this.viewerDue = false; // viewers leave at the end
     r.end = { result, endedBy, endedAt: t, state: 'applied', appliedAt: t, purgeAt: t + KEEP };
   }
 
@@ -308,7 +319,7 @@ export class GameRoom extends DurableObject<Env> {
       this.schedule(now);
       await this.save();
     }
-    const state = await this.state();
+    const state = await this.state(seat !== null); // a seat's hello re-reads its message setting (D-31)
     if (!state) return;
     send(ws, state);
     send(ws, { t: 'viewers', n: this.viewers() });
@@ -317,13 +328,17 @@ export class GameRoom extends DurableObject<Env> {
 
   // A preset message (D-31): from a seat to the seats, never to viewers, between users whose messages are on.
   private async say(uid: number, seat: Seat, id: (RoomOut & { t: 'said' })['id']) {
-    const shown = await this.display();
+    const shown = await this.display().catch(() => new Map<number, db.Shown>()); // unknown settings send nothing
     const on = (u: number) => shown.get(u)?.messages === 1; // the map holds the seats only
     if (on(uid)) this.broadcast({ t: 'said', seat, id }, (a) => on(a.uid));
   }
 
-  private async state(): Promise<RoomOut | undefined> {
-    const shown = await this.display();
+  // The state, with the seats' names and ratings; a failed read shows no names and starting ratings (B-7).
+  private async state(fresh = false): Promise<RoomOut | undefined> {
+    const shown = await this.display(fresh).catch((err) => {
+      log('error', { source: 'room', kind: 'display', ...errorFields(err) });
+      return new Map<number, db.Shown>();
+    });
     const r = this.rec;
     if (!r) return;
     const season = seasonOf(Date.now());
@@ -343,11 +358,18 @@ export class GameRoom extends DurableObject<Env> {
     return { t: 'state', variant, opts, moves, seats, clocks: this.clocks(), status, seq: moves.length, ...result };
   }
 
-  private display() {
+  // One read at a time, shared by concurrent callers; `fresh` starts a new one unless one is in flight.
+  private display(fresh = false) {
     const r = this.r;
+    if (fresh && this.shownDone) this.shown = undefined;
+    if (this.shown) return this.shown;
     const ids = r.seats.filter((uid) => uid !== null);
-    this.shown ??= db.shown(this.env.DB, ids, r.mode, r.variant, seasonOf(Date.now())).then(
-      (rows) => new Map(rows.map((row) => [row.id, row])),
+    this.shownDone = false;
+    this.shown = db.shown(this.env.DB, ids, r.mode, r.variant, seasonOf(Date.now())).then(
+      (rows) => {
+        this.shownDone = true;
+        return new Map(rows.map((row) => [row.id, row]));
+      },
       (err) => {
         this.shown = undefined;
         throw err;
@@ -421,13 +443,13 @@ export class GameRoom extends DurableObject<Env> {
     for (const [ws, a] of this.sockets(Date.now())) if (to(a)) ws.send(text);
   }
 
-  private viewers() {
-    return this.sockets().filter(([, a]) => this.seat(a.uid) === null).length;
+  private viewers(now?: number) {
+    return this.sockets(now).filter(([, a]) => this.seat(a.uid) === null).length;
   }
 
   // Viewer counts (B-17): to every socket at once, to the Hub at most every 5 s, the last change sent from the alarm.
   private async viewersChanged(now: number) {
-    this.broadcast({ t: 'viewers', n: this.viewers() });
+    this.broadcast({ t: 'viewers', n: this.viewers(now) }); // expired sockets closed before the count
     if (now >= this.viewerAt + VIEWER_REPORT) return this.reportViewers(now);
     if (this.viewerDue) return;
     this.viewerDue = true;
