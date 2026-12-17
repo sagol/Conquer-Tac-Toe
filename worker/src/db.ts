@@ -179,21 +179,16 @@ export async function zeroEnd(db: D1Database, row: Record<string, unknown>, id: 
 
 // The result batch's statements (section 8, step 3), every value bound; no upserts.
 // A notification only for an account not deleted when the batch commits (B-25: D-25 deletes them in one batch).
-export const notify = (db: D1Database, user: number, kind: string, data: string, at: number) =>
-  sql(
-    db,
-    'INSERT INTO notifications (user_id, kind, data, created_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1 AND deleted_at IS NULL)',
-    user,
-    kind,
-    data,
-    at,
-  );
-export const insert = (db: D1Database, table: string, row: Record<string, unknown>) =>
-  sql(
-    db,
-    `INSERT INTO ${table} (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`,
-    ...Object.values(row),
-  );
+export const notify = (db: D1Database, user: number, kind: string, data: string, at: number) => {
+  const live = { where: 'EXISTS (SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL)', values: [user] };
+  return insert(db, 'notifications', { user_id: user, kind, data, created_at: at }, live);
+};
+// A row; with a guard, an INSERT ... SELECT that adds it only while the guard holds.
+export const insert = (db: D1Database, table: string, row: Record<string, unknown>, guard?: Guard) => {
+  const q = Object.keys(row).map(() => '?');
+  const tail = guard ? `SELECT ${q} WHERE ${guard.where}` : `VALUES (${q})`;
+  return sql(db, `INSERT INTO ${table} (${Object.keys(row)}) ${tail}`, ...Object.values(row), ...(guard?.values ?? []));
+};
 export const update = (db: D1Database, table: string, row: Record<string, unknown>, where: Record<string, unknown>) =>
   sql(
     db,
@@ -203,3 +198,84 @@ export const update = (db: D1Database, table: string, row: Record<string, unknow
     ...Object.values(row),
     ...Object.values(where),
   );
+
+// Admission (P:133): the checks an admitting write carries in its own statement, so concurrent creates, joins and
+// rematches cannot pass them together. Each user in `adds` holds fewer than `limit` open or active games besides this
+// one (two counts on games_p1_state and games_p2_state, migration 0004; bot games included); every user in `all` is live and not banned (auth.ts). The limit is
+// settings().game_limit, bound like every value.
+const COUNT = `(SELECT COUNT(*) FROM games WHERE p1 = ? AND status IN ('open','active') AND id != ?)
+  + (SELECT COUNT(*) FROM games WHERE p2 = ? AND status IN ('open','active') AND id != ?)`;
+const LIVE = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL AND COALESCE(banned_until, 0) <= ?)';
+type Guard = { where: string; values: unknown[] };
+function admission(id: string, adds: number[], all: number[], limit: number, now: number): Guard {
+  const where = [...adds.map(() => `${COUNT} < ?`), ...all.map(() => LIVE)].join(' AND ');
+  return { where, values: [...adds.flatMap((u) => [u, id, u, id, limit]), ...all.flatMap((u) => [u, now])] };
+}
+
+// Create's and a rematch's insert of a new row (P:129); its columns are those the result later writes over (finish.ts).
+// True when the admission let it in.
+export async function createGame(
+  db: D1Database,
+  row: Record<string, unknown> & { id: string },
+  humans: number[],
+  limit: number,
+  now: number,
+) {
+  return (await insert(db, 'games', row, admission(row.id, humans, humans, limit, now)).run()).meta.changes > 0;
+}
+
+// The join's write (P:131): the limit for the joiner only, the live and ban checks for both users.
+export async function joinGame(
+  db: D1Database,
+  id: string,
+  seats: [number, number],
+  joiner: number,
+  limit: number,
+  now: number,
+) {
+  const a = admission(id, [joiner], seats, limit, now); // the seats are the joiner and the creator
+  const query = `UPDATE games SET p1 = ?, p2 = ?, status = 'active' WHERE id = ? AND status = 'open' AND ${a.where}`;
+  return (await sql(db, query, ...seats, id, ...a.values).run()).meta.changes > 0;
+}
+
+// The read after an admitting write that changed no row or threw (P:133): the row, and who the admission refused. A
+// missing, deleted or banned user is `forbidden`, which wins; a count at the limit is `limit`, for `adds` only, so a
+// lowered game_limit never refuses a join's creator (P:131). A refusal is never retried as transient.
+export type Refusal = 'limit' | 'forbidden';
+export type GameRow = {
+  p1: number | null;
+  p2: number | null;
+  status: string;
+  result: string | null;
+  reason: string | null;
+  ended_by: string | null;
+  ended_at: number | null;
+};
+const ADMITTED = 'SELECT p1, p2, status, result, reason, ended_by, ended_at FROM games WHERE id = ?';
+const ADMITS = `SELECT deleted_at, banned_until, ${COUNT} AS n FROM users WHERE id = ?`;
+const ALIVE = 'SELECT deleted_at, banned_until FROM users WHERE id = ?'; // a join's creator: no count is compared (P:131)
+export async function admitted(db: D1Database, id: string, adds: number[], all: number[], limit: number, now: number) {
+  const reads = all.map((u) => (adds.includes(u) ? sql(db, ADMITS, u, id, u, id, u) : sql(db, ALIVE, u)));
+  const [game, ...users] = await db.batch([sql(db, ADMITTED, id), ...reads]);
+  const refused = new Map<number, Refusal>();
+  for (const [i, u] of all.entries()) {
+    const s = users[i].results[0] as (Status & { n: number }) | undefined;
+    if (!s || s.deleted_at !== null || (s.banned_until ?? 0) > now) refused.set(u, 'forbidden');
+    else if (adds.includes(u) && s.n >= limit) refused.set(u, 'limit');
+  }
+  return { row: (game.results[0] as GameRow | undefined) ?? null, refused };
+}
+
+// D-23 (P:81): the seats of a new bot game, the human's from the parity of their done bot games in the variant: even
+// in p1, odd in p2, both counts covered by migration 0004's indexes. ML leaves lesson games out.
+const PARITY = `SELECT (SELECT COUNT(*) FROM games WHERE p1 = ?1 AND mode = 'bot' AND status = 'done' AND variant = ?2)
+  + (SELECT COUNT(*) FROM games WHERE p2 = ?1 AND mode = 'bot' AND status = 'done' AND variant = ?2) AS n`;
+type Seats = [number | null, number | null];
+export const botSeats = async (db: D1Database, uid: number, variant: string): Promise<Seats> =>
+  ((await sql(db, PARITY, uid, variant).first<{ n: number }>())?.n ?? 0) % 2 ? [null, uid] : [uid, null];
+
+// A block in either direction (P:83): a rematch of the pair is refused.
+const BLOCKED =
+  'SELECT EXISTS (SELECT 1 FROM blocks WHERE (user_id = ?1 AND blocked_id = ?2) OR (user_id = ?2 AND blocked_id = ?1)) AS b';
+export const blocked = async (db: D1Database, a: number, b: number) =>
+  (await sql(db, BLOCKED, a, b).first<{ b: number }>())?.b === 1;

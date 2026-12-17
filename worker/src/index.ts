@@ -8,6 +8,7 @@ import { matchedRoutes, routePath } from 'hono/route';
 import { access, isAdmin } from './admin.ts';
 import * as auth from './auth.ts';
 import * as db from './db.ts';
+import * as games from './games.ts';
 import { errorFields, fail, limit, log } from './http.ts';
 import { getSettings, putSettings, settings } from './settings.ts';
 
@@ -88,6 +89,8 @@ app.post('/api/auth/logout', auth.session, userLimit('API_LIMIT'), auth.logout);
 app.get('/api/me', (c) => c.json(auth.me(c.get('user'))));
 app.put('/api/me', userLimit('HANDLE_LIMIT'), auth.putMe); // renames as well as rerolls (4.5)
 app.get('/api/handles', userLimit('HANDLE_LIMIT'), auth.handles);
+app.post('/api/games', games.create);
+app.post('/api/games/:id/join', games.join);
 
 // Upgrades (spec 2.3): the object gets the user and session expiry in headers that replace any client value; it has
 // no public route. Its answer, a 101 or a refusal, is copied with the object's headers so the global no-store can
@@ -101,13 +104,8 @@ async function forward(c: Context<App>, stub: DurableObjectStub) {
 }
 app.get('/ws/hub', (c) => forward(c, c.env.HUB.getByName('hub')));
 app.get('/ws/game/:id', (c) => {
-  let id: DurableObjectId;
-  try {
-    id = c.env.ROOMS.idFromString(c.req.param('id')); // a malformed id or another namespace's throws (P:120)
-  } catch {
-    return c.notFound();
-  }
-  return forward(c, c.env.ROOMS.get(id));
+  const room = games.roomOf(c);
+  return room ? forward(c, room) : c.notFound();
 });
 
 // The daily cron (4.1), a list of steps. Every step runs; each failure is logged, and one error after the last step

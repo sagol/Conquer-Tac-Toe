@@ -6,7 +6,7 @@ import { DAY } from 'engine/play';
 import { BOT_RD, current, idle, rate, seasonOf } from 'engine/rating';
 import * as db from './db.ts';
 import { log } from './http.ts';
-import type { Rec } from './room.ts';
+import type { Init, Rec } from './room.ts';
 
 export type Deltas = [number | null, number | null];
 type End = NonNullable<Rec['end']>;
@@ -15,13 +15,32 @@ type Applied = { state: 'applied' | 'lost'; deltas?: Deltas; written: boolean };
 
 const side = (s: Seat | null) => (s === null ? null : s === 0 ? 'p1' : 'p2');
 
+// The games row's columns fixed at creation: the admitting insert (room.ts newGame) and the result write the same, so
+// the result never rewrites a created row with other values (M6c spec 2.2 item 2).
+export const created = (g: Omit<Init, 'status' | 'unrated'> & { status: string }, rating: number | null) => ({
+  variant: g.variant,
+  options: JSON.stringify(g.opts),
+  mode: g.mode,
+  bot_level: g.level,
+  bot_rating: rating,
+  p1: g.seats[0],
+  p2: g.seats[1],
+  status: g.status,
+  clock: g.clock,
+  created_at: g.createdAt,
+});
+
 export async function apply(d1: D1Database, r: Rec, now: () => number): Promise<Applied> {
   const end = r.end as End;
   if (!r.moves.length) {
     const row = { status: r.status, reason: end.result.reason, ended_by: side(end.endedBy), ended_at: end.endedAt };
     const { changed, status } = await db.zeroEnd(d1, row, r.id, r.status === 'cancelled' ? 'open' : 'active');
     if (!changed && status !== null && status !== r.status) log('error', { source: 'room', kind: 'zero_end', status });
-    return { state: 'applied', written: changed }; // unchanged: no row (never inserted) or the room's own end
+    // An open row under an active room's end: a D1 restore undid the join (E-44). The room's end closes it, seats too.
+    const reopened = !changed && status === 'open' && r.status !== 'cancelled';
+    const seats = { p1: r.seats[0], p2: r.seats[1] };
+    const again = reopened && (await db.zeroEnd(d1, { ...row, ...seats }, r.id, 'open')).changed;
+    return { state: 'applied', written: changed || again }; // unchanged: no row (never inserted) or the room's own end
   }
   let seen = '';
   let error: unknown;
@@ -98,24 +117,15 @@ function compute(d1: D1Database, r: Rec, end: End, game: db.Game, seats: db.Seat
   }
   const result = done ? (winner === null ? 'draw' : side(winner)) : null;
   const columns = {
-    variant: r.variant,
-    options: JSON.stringify(r.opts),
-    mode: r.mode,
-    bot_level: r.level,
-    bot_rating: bot,
-    p1: r.seats[0],
-    p2: r.seats[1],
-    status: r.status,
+    ...created(r, bot),
     result,
     reason,
     ended_by: side(end.endedBy),
     rated: +rated,
-    clock: r.clock,
     season,
     moves: r.moves.join(' '),
     p1_delta: deltas[0],
     p2_delta: deltas[1],
-    created_at: r.createdAt,
     ended_at: at,
   };
   const id = { id: r.id };
