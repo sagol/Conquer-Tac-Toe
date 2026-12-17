@@ -5,7 +5,7 @@ import { accept } from './room.ts';
 // its result was applied, which the reconcile reads (P:684).
 export type Report = { game: string } & (
   | { viewers: number }
-  | { kind: 'open' | 'end'; variant: string; seats: (number | null)[]; at: number }
+  | { kind: 'open' | 'join' | 'end'; variant: string; seats: (number | null)[]; at: number }
 );
 
 // Hub (plan 4.1, 4.2), the one instance, env.HUB.getByName('hub'): M5's stub, whose body M7 replaces. revoke() has no

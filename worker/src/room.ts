@@ -2,16 +2,17 @@ import { DurableObject } from 'cloudflare:workers';
 import { BOT_NAMES, type Move, type Opts, type Position, type Seat } from 'engine/game';
 import { byId } from 'engine/games';
 import { checkOpts, DAY, find, MAX_PLIES, RELAXED, replay } from 'engine/play';
-import { parseRoom, type RoomOut, type Status } from 'engine/protocol';
+import { parseRoom, type RoomIn, type RoomOut, type Status } from 'engine/protocol';
 import { current, START, seasonOf } from 'engine/rating';
 import { botTurn } from './bot.ts';
 import * as db from './db.ts';
-import { apply, type Deltas } from './finish.ts';
-import { errorFields, log } from './http.ts';
+import { apply, created, type Deltas } from './finish.ts';
+import { attempt, log, logged } from './http.ts';
+import { settings } from './settings.ts';
 
 // GameRoom (plan 4.1, 4.2; M6 design note), one per game and the only authority on its board, clocks and result. It
 // keeps one record under one key, stored before anything it changes is sent, and writes its result to D1 (finish.ts)
-// and its open request and end to the Hub until acknowledged. Create, join and rematch come with M6c (plan, M6 parts).
+// and its open request, join and end to the Hub until acknowledged.
 const KEEP = 31 * DAY; // the final record's lifetime after the result (P:142)
 const FLOOR = 2_000; // an alarm run whose item threw or found its attempt in flight re-arms no earlier (section 4)
 // A lease (design section 4): the next attempt of a pending result or Hub report, 2 s doubling to 10 minutes, no limit.
@@ -22,6 +23,7 @@ const lease = ({ tries }: { tries: number }, now: number) => ({
 const SOCKETS = 4; // per user and room (4.2 Sockets)
 const VIEWERS = 500;
 const VIEWER_REPORT = 5_000; // the Hub hears the viewer count at most this often (B-17)
+const REMATCH = 60_000; // the rematch window after a done game's application (P:142)
 export const EXPIRED = 4001; // the session's `exp` passed: sign in again (4.2 Messages)
 export const REVOKED = 4003; // revoke(uid): reconnect, and the Worker's session check decides (B-50)
 const utf8 = new TextEncoder();
@@ -30,6 +32,10 @@ type Att = { uid: number; exp: number };
 // The wire's result; winner null for a draw, abort or cancel; deltas once applied, per seat, null when unrated.
 type Result = { winner: Seat | null; reason: string; deltas?: Deltas };
 type Lease = { at: number; tries: number };
+type Join = { uid: number; seats: [number, number] };
+type Window = { until: number; offer: Seat | null };
+// join(uid)'s answers (D:52-61); `refused` is the joiner's own `forbidden` from T8, not the creator row's.
+export type Joined = 'forbidden' | 'active' | 'pending' | 'limit' | 'refused' | 'closed' | 'none';
 // What a game's creator decides (4.2 Create); init() stores it, and a repeat must carry the same.
 export interface Init {
   variant: string;
@@ -61,16 +67,31 @@ export interface Rec extends Omit<Init, 'status'> {
     appliedAt: number | null; // the time of the last application, which the end report carries
     purgeAt: number | null; // set once, at the first application
   } | null;
-  retry: Lease | null; // the pending result's next attempt
-  hub: (Lease & { due: 'open' | 'end' | null }) | null; // the report still due; null until the first (B-16)
+  retry: Lease | null; // the pending join's or result's next attempt; the two never overlap (D:96)
+  hub: (Lease & { due: 'open' | 'join' | 'end' | null }) | null; // the report still due; null until the first (B-16)
+  join: Join | null; // the pending join write and its drawn seats (P:131)
+  cancel: { by: 0 | null; at: number } | null; // a cancel stored while the join is pending, re-run by it (B-32)
+  rematch: Window | null; // open 60 s after a done game's application, with the one pending offer (B-14)
 }
 
 const other = (s: Seat): Seat => (s === 0 ? 1 : 0);
+const CANCELLED: Result = { winner: null, reason: 'Cancelled' }; // B-9
+export const REFUSED = { limit: 'Too many games', forbidden: 'Not allowed' }; // the admission's codes (P:133)
+const sideSeat = (side: string | null): Seat | null => (side === 'p1' ? 0 : side === 'p2' ? 1 : null); // a D1 side as a seat
+// The level's display rating at creation (E-18): the record's and the create route's games row.
+const levelRating = (i: Pick<Init, 'variant' | 'level'>) =>
+  (i.level && byId.get(i.variant)?.levels[i.level - 1]?.rating) || null;
+// The deployed rules still take a new game of this variant and options: not retired, options accepted (P:79, P:131).
+const allowed = (g: Pick<Init, 'variant' | 'opts'>) => {
+  const v = byId.get(g.variant);
+  return !!v && v.status !== 'retired' && !!attempt(() => checkOpts(v, g.opts));
+};
 const preset = (g: Pick<Init, 'variant' | 'clock'>) =>
   g.clock === 'live' ? (byId.get(g.variant)?.clock ?? RELAXED) : RELAXED;
-// A socket the same event already closed (an end, a revoke) gets nothing.
-const send = (ws: WebSocket, msg: RoomOut) => {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+// A socket the same event already closed (an end, a revoke) gets nothing, nor does any socket a state that a purge
+// during its read left undefined.
+const send = (ws: WebSocket, msg?: RoomOut) => {
+  if (msg && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 };
 const fault = (ws: WebSocket, error: 'illegal' | 'forbidden' | 'rate', message: string) =>
   send(ws, { t: 'error', error, message });
@@ -85,6 +106,9 @@ export class GameRoom extends DurableObject<Env> {
   private shown?: Promise<Map<number, db.SeatRow>>; // the seats' display, one shared read at a time (B-26)
   private shownDone = false;
   private applying = false; // one application at a time (B-21)
+  private joining = false; // one join write at a time (B-21)
+  private creating = false; // a rematch's checks and creation in flight (B-48)
+  private unreadable = false; // load() could not read the record
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -101,8 +125,10 @@ export class GameRoom extends DurableObject<Env> {
   private async load() {
     try {
       this.rec = await this.ctx.storage.get<Rec>('room');
+      this.unreadable = false;
     } catch (err) {
-      return log('error', { source: 'room', kind: 'unreadable', ...errorFields(err) });
+      this.unreadable = true;
+      return logged('room', 'unreadable')(err);
     }
     if (this.rec?.status === 'active') this.wake();
     // No record: sockets accepted before rooms had one (M5) survive a code update; nothing may use them.
@@ -144,9 +170,12 @@ export class GameRoom extends DurableObject<Env> {
       ...empty,
       id: this.ctx.id.toString(),
       init: JSON.stringify(i),
-      rating: (i.level && byId.get(i.variant)?.levels[i.level - 1]?.rating) || null,
+      rating: levelRating(i),
       activeAt,
       hub: null,
+      join: null,
+      cancel: null,
+      rematch: null,
       moves: [],
       left: [ms, ms],
     };
@@ -155,9 +184,9 @@ export class GameRoom extends DurableObject<Env> {
     return true;
   }
 
-  // T5: the create route's undo after an admission refusal, before any move; an empty room refuses it (T4).
+  // T5: the create route's undo after an admission refusal, before any move or join; an empty room refuses it (T4).
   async drop(): Promise<boolean> {
-    if (!this.rec || this.rec.moves.length || this.rec.end) return false;
+    if (!this.rec || this.rec.moves.length || this.rec.end || this.rec.join) return false;
     await this.ctx.storage.deleteAll();
     this.rec = undefined;
     return true;
@@ -215,11 +244,17 @@ export class GameRoom extends DurableObject<Env> {
       return this.play(m, now);
     }
     if (msg.t === 'say') return this.say(uid, seat, msg.id);
-    // Before the first move resign and abort are free (D-23, B-11), and the creator's abort cancels an open request.
-    const free = !r.moves.length && (active || (msg.t === 'abort' && r.status === 'open' && seat === 0));
-    if ((msg.t === 'resign' || msg.t === 'abort') && free) return this.abort(seat, now);
+    // The creator's abort cancels an open request; while a join is pending the sender gets `state`, and the outcome
+    // follows as `ended` or `error forbidden` (B-32, D:363).
+    if (msg.t === 'abort' && r.status === 'open' && seat === 0) {
+      if ((await this.cancel(0, now)) === 'pending') send(ws, await this.state());
+      return;
+    }
+    // Before the first move resign and abort are free (D-23, B-11).
+    if ((msg.t === 'resign' || msg.t === 'abort') && active && !r.moves.length) return this.abort(seat, now);
     if (msg.t === 'resign' && active) return this.end('done', { winner: other(seat), reason: 'Resigned' }, null, now);
-    return fault(ws, 'forbidden', 'Not now'); // rematch arrives with M6c
+    if (msg.t === 'rematch') return this.rematch(ws, uid, seat, msg.op, now);
+    return fault(ws, 'forbidden', 'Not now');
   }
 
   async webSocketClose(ws: WebSocket) {
@@ -231,10 +266,13 @@ export class GameRoom extends DurableObject<Env> {
     await this.webSocketClose(ws);
   }
 
-  // One alarm for every due item (P:138, design section 4), in order: deadlines, the bot, the result, the viewer count,
-  // the Hub report and the deletion of the final record. Each item catches its own errors.
+  // One alarm for every due item (P:138, design section 4), in order: deadlines, the pending join, the bot, the result,
+  // the viewer count, the Hub report and the deletion of the final record. Each item catches its own errors.
   async alarm() {
     const start = Date.now();
+    if (this.unreadable) await this.load();
+    // A record still unreadable keeps the alarm: the throw makes the platform retry it (B-33).
+    if (this.unreadable) throw new Error('room record unreadable');
     if (!this.rec) return;
     let floor = 0;
     const run = async (item: () => unknown) => {
@@ -242,16 +280,17 @@ export class GameRoom extends DurableObject<Env> {
         await item();
       } catch (err) {
         floor = start + FLOOR;
-        log('error', { source: 'room', kind: 'alarm', ...errorFields(err) });
+        logged('room', 'alarm')(err);
       }
     };
     await run(() => this.prelude(start));
+    await run(() => this.r.join && start >= (this.r.retry as Lease).at && this.joinWrite(start));
     await run(() => botTurn(this, start));
     await run(() => this.r.end?.state === 'pending' && start >= (this.r.retry as Lease).at && this.finish(start));
     await run(() => this.viewerDue && start >= this.viewerAt + VIEWER_REPORT && this.reportViewers(start));
     await run(() => this.report(start));
     await run(() => this.purge(start));
-    if (this.applying) floor = start + FLOOR; // another event's application is still in flight
+    if (this.applying || this.joining || this.creating) floor = start + FLOOR; // another event's attempt is in flight
     if (this.rec) await this.ctx.storage.setAlarm(Math.max(this.due(), floor));
   }
 
@@ -264,10 +303,17 @@ export class GameRoom extends DurableObject<Env> {
     this.rec = undefined;
   }
 
-  // Every event first applies the deadlines that passed by its start (P:138): the wake check, the clock flag, idle.
+  // Every event first applies the deadlines that passed by its start (P:138): the wake check, the clock flag, idle
+  // (while a join is pending it only stores the cancel, B-32), and after the end the rematch window, which waits for a
+  // creation in flight (D:190).
   private async prelude(now: number) {
     const r = this.r;
-    if (r.end) return;
+    if (r.end) {
+      if (!r.rematch || now < r.rematch.until || this.creating) return;
+      r.rematch = null;
+      await this.save();
+      return this.broadcast(await this.state());
+    }
     if (r.status === 'active' && this.broken) {
       log('error', { source: 'room', kind: 'rules_updated', variant: r.variant });
       return this.abort(null, now, 'Rules updated');
@@ -275,7 +321,7 @@ export class GameRoom extends DurableObject<Env> {
     const s = r.since;
     if (s && now >= s.at + r.left[s.seat])
       return this.end('done', { winner: other(s.seat), reason: 'Out of time' }, null, now);
-    if (now >= this.idleAt()) return this.abort(null, now);
+    if (now >= this.idleAt()) await (r.status === 'open' ? this.cancel(null, now) : this.abort(null, now));
   }
 
   // Plays a legal move for the seat to move, a human's or the bot's reply (bot.ts): clocks (8.1), the move, then an
@@ -284,8 +330,14 @@ export class GameRoom extends DurableObject<Env> {
     const r = this.r;
     const seat = this.pos.turn() as Seat;
     const name = this.pos.name(m);
-    this.pos.play(m); // the engine first: a throw here leaves the record as it was
-    const next = this.pos.turn();
+    let next: ReturnType<Position['turn']>;
+    try {
+      this.pos.play(m); // the engine first: a throw here leaves the record as it was
+      next = this.pos.turn();
+    } catch (err) {
+      this.wake(); // and the position, replayed from the record
+      throw err;
+    }
     r.bot = { at: null, tries: 0, reply: null }; // a bot reply is used up only once the engine took it
     r.fallback ||= fallback;
     const { incrementMs, capMs } = preset(r);
@@ -310,12 +362,204 @@ export class GameRoom extends DurableObject<Env> {
     await this.ended();
   }
 
-  // A free end before the first move: an open request is cancelled (T9; M6c adds the pending join's marker, B-32),
-  // an active game aborted (T13, T18, T19). `by` is the seat whose own command it was, else null (B-10).
-  abort(by: Seat | null, t: number, reason?: string) {
-    const open = this.r.status === 'open';
-    const result = { winner: null, reason: reason ?? (open ? 'Cancelled' : 'Aborted') };
-    return this.end(open ? 'cancelled' : 'aborted', result, by, t);
+  // A free end of an active game before the first move (T13, T18, T19). `by` is the seat whose own command it was,
+  // else null (B-10).
+  abort(by: Seat | null, t: number, reason = 'Aborted') {
+    return this.end('aborted', { winner: null, reason }, by, t);
+  }
+
+  // The cancel contract (B-32, D:168-177), every cancel of an open request: the creator's abort (by 0), idle and T6
+  // (null). With no join pending it is T9; with one it stores the marker, which keeps its first `at`, and the
+  // creator's `by` once given.
+  async cancel(by: 0 | null, t: number): Promise<'cancelled' | 'not_open' | 'pending'> {
+    const r = this.r;
+    if (r.status !== 'open') return r.status === 'cancelled' ? 'cancelled' : 'not_open';
+    if (!r.join) {
+      await this.end('cancelled', CANCELLED, by, t);
+      return 'cancelled';
+    }
+    r.cancel = { by: by ?? r.cancel?.by ?? null, at: r.cancel?.at ?? t };
+    await this.save();
+    return 'pending';
+  }
+
+  // Join (P:131, D:52-61): the outcome rows top to bottom, the creator's first (D:778), then T6: a retired variant or
+  // rejected options cancel the request (T9, ended_by NULL); otherwise the drawn seats (D-23) and the lease are stored
+  // before the admitting UPDATE.
+  async join(uid: number): Promise<Joined> {
+    if (!this.rec) return 'none'; // T4
+    const now = Date.now();
+    await this.prelude(now);
+    const r = this.r;
+    const i = JSON.parse(r.init) as Init;
+    const seated = this.seat(uid) !== null;
+    if ((i.status === 'open' && uid === i.seats[0]) || (r.mode === 'bot' && seated)) return 'forbidden';
+    if (r.status === 'active' && seated) return 'active';
+    if (r.join?.uid === uid) return 'pending';
+    if (r.join || r.status !== 'open') return 'closed';
+    if (!allowed(r)) {
+      await this.cancel(null, now);
+      return 'closed';
+    }
+    const creator = r.seats[0] as number;
+    r.join = { uid, seats: Math.random() < 0.5 ? [creator, uid] : [uid, creator] };
+    r.retry = lease({ tries: 0 }, now);
+    await this.save();
+    return this.joinWrite(now);
+  }
+
+  // The join item (D:145-149), from the RPC and the alarm: the admitting UPDATE under the lease, then, when it changed
+  // no row or threw, the read decides (P:133). A row `open` re-runs a stored cancel (T9) after refusing the joiner
+  // (T8) or nobody; a failed read, or nobody refused and no cancel, keeps the join for the alarm (T10).
+  private async joinWrite(now: number): Promise<Joined> {
+    if (this.joining) return 'pending'; // the alarm leaves `retry.at`, and the floor re-arms (D:440)
+    this.joining = true;
+    try {
+      const r = this.r;
+      const { uid, seats } = r.join as Join;
+      const creator = r.seats[0] as number;
+      await this.renew(now);
+      const limit = (await settings(this.env.DB).catch(logged('room', 'join')))?.game_limit;
+      if (limit === undefined) return await this.keep(); // T10, as for a failed read below
+      const wrote = await db.joinGame(this.env.DB, r.id, seats, uid, limit, now).catch(logged('room', 'join'));
+      if (wrote) return await this.joined(seats, now);
+      const read = await db
+        .admitted(this.env.DB, r.id, [uid], [uid, creator], limit, now)
+        .catch(logged('room', 'join'));
+      const row = read?.row;
+      const code = read?.refused.get(uid);
+      const ends = !!(read?.refused.has(creator) || r.cancel); // a refused creator (D:147) or a stored cancel (B-32)
+      if (!read || (row?.status === 'open' && !code && !ends)) return await this.keep();
+      if (row?.status === 'active') return await this.joined([row.p1, row.p2] as [number, number], now); // lost ack
+      Object.assign(r, { join: null, retry: null }); // T8, T9 and T11 release the join
+      if (!row) return await this.settle(uid, 'cancelled', CANCELLED, r.cancel?.by ?? null, r.cancel?.at ?? now, now);
+      if (row.status !== 'open') {
+        const result = { winner: sideSeat(row.result), reason: row.reason ?? 'Cancelled' };
+        return await this.settle(uid, row.status as Status, result, sideSeat(row.ended_by), row.ended_at ?? now, now);
+      }
+      // T9, ended with a stored marker's by and at (JC-10), or T8: the request stays open. The joiner is told once the
+      // release is stored, and before T9's application closes its viewer socket.
+      const m = r.cancel;
+      if (ends) this.close('cancelled', CANCELLED, m?.by ?? null, m?.at ?? now);
+      r.cancel = null;
+      await this.save();
+      this.tell(uid, code ?? 'forbidden');
+      if (ends) await this.ended();
+      return code === 'limit' ? 'limit' : code ? 'refused' : 'closed';
+    } finally {
+      this.joining = false;
+    }
+  }
+
+  // T10: the join and its lease stay stored, and the alarm retries.
+  private async keep(): Promise<Joined> {
+    await this.save();
+    return 'pending';
+  }
+
+  // T7 (D:145): the join committed. A row with other seats than the pending ones is followed, with an error event
+  // (S-5). The wake replays the new game before the put; a creator's stored abort is answered `error forbidden`.
+  private async joined(seats: [number, number], now: number): Promise<Joined> {
+    const r = this.r;
+    const { uid, seats: drawn } = r.join as Join;
+    const creator = r.seats[0];
+    const by = r.cancel?.by;
+    if (String(seats) !== String(drawn)) log('error', { source: 'room', kind: 'join_seats', game: r.id });
+    Object.assign(r, { seats, status: 'active', activeAt: now, join: null, retry: null, cancel: null });
+    r.hub = { due: 'join', at: now, tries: 0 }; // a new slot object: it supersedes the open report (B-16)
+    this.wake();
+    this.shown = undefined; // the old seats' display (B-26)
+    await this.save();
+    this.broadcast(await this.state());
+    if (by === 0) this.tell(creator as number, 'forbidden');
+    if (!r.end) await this.viewersChanged(now); // the joiner's viewer socket is now a seat; none after an end (E-5)
+    if (seats.includes(uid)) return 'active';
+    this.tell(uid, 'forbidden');
+    return 'closed';
+  }
+
+  // T11 (D:149): the row ended outside the room, or is missing; the room ends locally with no D1 write and keeps the
+  // Hub end report and the purge due. No rematch window. The joiner hears first, then everyone gets `ended`.
+  private async settle(uid: number, status: Status, result: Result, by: Seat | null, at: number, now: number) {
+    const r = this.r;
+    r.cancel = null;
+    this.close(status, result, by, at);
+    Object.assign(r.end as NonNullable<Rec['end']>, { state: 'applied', appliedAt: now, purgeAt: now + KEEP });
+    r.retry = null;
+    r.hub = { due: 'end', at: now, tries: 0 };
+    await this.save();
+    this.tell(uid, 'forbidden');
+    this.broadcast({ t: 'ended', result });
+    this.closeViewers();
+    return 'closed' as const;
+  }
+
+  // Rematch (T23; D:396-404, B-14): one offer at a time while the window is open, which only a done game's first
+  // application opens (finish); in a bot game the bot accepts at once, and an offer meeting the other seat's counts
+  // as its accept. Every op waits for a creation in flight.
+  private async rematch(ws: WebSocket, uid: number, seat: Seat, op: (RoomIn & { t: 'rematch' })['op'], now: number) {
+    const r = this.r;
+    const w = r.rematch;
+    if (!w || r.end?.state !== 'applied' || this.creating) return fault(ws, 'forbidden', 'Not now');
+    const o = w.offer;
+    const bot = this.botSeat();
+    this.creating = true;
+    try {
+      if (op === 'offer' && o === null && bot !== null) return await this.recreate(ws, uid, seat, bot, now);
+      if ((op === 'offer' || op === 'accept') && o === other(seat))
+        return await this.recreate(ws, uid, seat, seat, now);
+      // A PvP offer stands once the refusal checks pass; a refused one falls through to `forbidden`.
+      if (op === 'offer' && o === null && (await this.rematchable(w, uid, seat))) w.offer = seat;
+      else if ((op === 'decline' && o === other(seat)) || (op === 'cancel' && o === seat)) w.offer = null;
+      else return fault(ws, 'forbidden', 'Not now');
+      await this.save();
+      this.broadcast({ t: 'rematch', op, by: seat });
+    } catch (err) {
+      // A failed read or call: as an unknown creation (S-14), the offer cleared, the window open, both seats told.
+      logged('room', 'rematch')(err);
+      w.offer = null;
+      await this.save();
+      this.broadcast(await this.state());
+    } finally {
+      this.creating = false;
+    }
+  }
+
+  // The rematch's refusal checks (B-38, S-3): the rules, creation on and no maintenance, and in PvP no block either
+  // way; then the window, its offer and the sender's seat must be as they were before the reads (D:403).
+  private async rematchable(w: Window, uid: number, seat: Seat) {
+    const r = this.r;
+    const offer = w.offer;
+    if (!allowed(r)) return false;
+    const { creation, maintenance } = await settings(this.env.DB);
+    const block = r.mode === 'pvp' && (await db.blocked(this.env.DB, r.seats[0] as number, r.seats[1] as number));
+    return creation && !maintenance && !block && r.rematch === w && w.offer === offer && this.seat(uid) === seat;
+  }
+
+  // The rematch's creation (B-48): PvP seats swapped, a bot game's human placed by the parity count (B-15), the same
+  // settings with `unrated` from the variant's status now (D:402). A refusal or an unknown outcome clears the offer
+  // and leaves the window open, each refused user told its own code (S-14); the new room ends on its idle alarm.
+  private async recreate(ws: WebSocket, uid: number, seat: Seat, by: Seat, now: number) {
+    const r = this.r;
+    const w = r.rematch as Window;
+    const human = r.seats.find((u) => u !== null) as number;
+    const seats: Init['seats'] =
+      r.mode === 'bot' ? await db.botSeats(this.env.DB, human, r.variant) : [r.seats[1], r.seats[0]];
+    const ok = await this.rematchable(w, uid, seat);
+    const { variant, opts, mode, level, clock } = r;
+    const made = ok
+      ? await newGame(this.env, { variant, opts, mode, level, clock, seats, status: 'active', createdAt: now })
+      : undefined;
+    if (made && !made.refused && !made.unknown) {
+      r.rematch = null;
+      await this.save();
+      return this.broadcast({ t: 'rematch', op: 'accept', by, game: made.id.toString() });
+    }
+    w.offer = null;
+    await this.save();
+    if (!ok) fault(ws, 'forbidden', 'Not now');
+    for (const [u, code] of made?.refused ?? []) this.tell(u, code);
+    this.broadcast(await this.state());
   }
 
   // The bot's turn 400 to 900 ms ahead, charged to its clock except before the first move, so it never flags (P:139).
@@ -335,7 +579,7 @@ export class GameRoom extends DurableObject<Env> {
     r.status = status;
     this.viewerDue = false; // viewers leave at the end
     r.end = { result, endedBy, endedAt: t, state: 'pending', appliedAt: null, purgeAt: null };
-    r.retry = { at: t + FLOOR, tries: 1 };
+    r.retry = lease({ tries: 0 }, t);
     if (r.hub?.due === 'open') r.hub = { ...r.hub, due: null }; // a new slot, so an open report in flight clears nothing
   }
 
@@ -354,10 +598,7 @@ export class GameRoom extends DurableObject<Env> {
     if (this.applying) return false;
     this.applying = true;
     try {
-      if (end.state === 'pending' && r.retry && r.retry.at <= now) {
-        r.retry = lease(r.retry, now);
-        await this.save();
-      }
+      await this.renew(now);
       const out = await apply(this.env.DB, r, Date.now);
       const same = JSON.stringify(out.deltas) === JSON.stringify(end.result.deltas);
       if (!out.written && out.state === end.state && same) return true;
@@ -368,16 +609,27 @@ export class GameRoom extends DurableObject<Env> {
       end.result = { winner, reason, ...(out.deltas && { deltas: out.deltas }) };
       r.retry = null;
       r.hub = { due: 'end', at: now, tries: 0 }; // due at this event's time, so an alarm run sends it at once
+      const opens = first && out.state === 'applied' && r.status === 'done'; // not lost (T21) nor a rewrite (T24)
+      if (opens) r.rematch = { until: t + REMATCH, offer: null };
       await this.save();
       if (out.deltas) this.broadcast({ t: 'ended', result: end.result }); // a zero-move or lost end has none to add
-      if (first) for (const [ws, a] of this.sockets()) if (this.seat(a.uid) === null) ws.close(1000, 'game over');
+      if (first) this.closeViewers();
+      if (opens) this.broadcast(await this.state(), (a) => this.seat(a.uid) !== null); // the seats learn `until` (S-13)
       return true;
     } catch (err) {
-      log('error', { source: 'room', kind: 'result', tries: r.retry?.tries, ...errorFields(err) });
+      logged('room', 'result', { tries: r.retry?.tries })(err);
       return false;
     } finally {
       this.applying = false;
     }
+  }
+
+  // A due attempt of the pending join or result takes its next lease, stored before the D1 await (section 4). `retry`
+  // is null in every other state (Rec.retry).
+  private async renew(now: number) {
+    if (!this.r.retry || this.r.retry.at > now) return;
+    this.r.retry = lease(this.r.retry, now);
+    await this.save();
   }
 
   // The Hub item (B-16): the due report, under its lease; only the alarm sends it, so the lease is its guard. The
@@ -394,6 +646,11 @@ export class GameRoom extends DurableObject<Env> {
       h.due = null;
       await this.save();
     }
+  }
+
+  // After the end viewers leave (section 7): their sockets close with 1000.
+  private closeViewers() {
+    for (const [ws, a] of this.sockets()) if (this.seat(a.uid) === null) ws.close(1000, 'game over');
   }
 
   private async hello(ws: WebSocket, seat: Seat | null, now: number) {
@@ -425,10 +682,7 @@ export class GameRoom extends DurableObject<Env> {
 
   // The state, with the seats' names and ratings; a failed read shows no names and starting ratings (B-7).
   private async state(fresh = false): Promise<RoomOut | undefined> {
-    const shown = await this.display(fresh).catch((err) => {
-      log('error', { source: 'room', kind: 'display', ...errorFields(err) });
-      return new Map<number, db.SeatRow>();
-    });
+    const shown = (await this.display(fresh).catch(logged('room', 'display'))) ?? new Map<number, db.SeatRow>();
     const r = this.rec;
     if (!r) return;
     const season = seasonOf(Date.now());
@@ -444,26 +698,33 @@ export class GameRoom extends DurableObject<Env> {
     const { variant, opts, moves, status } = r;
     const seats = [player(r.seats[0]), player(r.seats[1])] as const;
     const result = r.end && { result: r.end.result };
-    return { t: 'state', variant, opts, moves, seats, clocks: this.clocks(), status, seq: moves.length, ...result };
+    const w = r.rematch;
+    const rematch = w && { rematch: { until: w.until, ...(w.offer !== null && { by: w.offer }) } }; // D:399
+    const clocks = this.clocks();
+    return { t: 'state', variant, opts, moves, seats, clocks, status, seq: moves.length, ...result, ...rematch };
   }
 
-  // One read at a time, shared by concurrent callers; `fresh` starts a new one unless one is in flight.
+  // One read at a time, shared by concurrent callers; `fresh` starts a new one unless one is in flight. A read the
+  // join replaced (T7) no longer touches the cache when it settles (S-6).
   private display(fresh = false) {
     const r = this.r;
     if (fresh && this.shownDone) this.shown = undefined;
     if (this.shown) return this.shown;
     this.shownDone = false;
-    this.shown = db.shown(this.env.DB, r.seats, r.mode, r.variant, seasonOf(Date.now())).then(
-      (rows) => {
+    const read = db.shown(this.env.DB, r.seats, r.mode, r.variant, seasonOf(Date.now()));
+    const shown: Promise<Map<number, db.SeatRow>> = read.then(
+      (rows): Map<number, db.SeatRow> | Promise<Map<number, db.SeatRow>> => {
+        if (this.shown !== shown) return this.display(); // its waiters get the new seats (S-6)
         this.shownDone = true;
         return new Map(rows.map((row) => [row.id, row]));
       },
       (err) => {
-        this.shown = undefined;
+        if (this.shown === shown) this.shown = undefined;
         throw err;
       },
     );
-    return this.shown;
+    this.shown = shown;
+    return shown;
   }
 
   private moved(seq: number): RoomOut {
@@ -489,10 +750,11 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   // Idle (P:135, B-5): an open request lives 24 hours; an active game without a move ends when the first mover's
-  // initial time has passed, unless the bot's first move is already scheduled (B-24).
+  // initial time has passed, unless the bot's first move is already scheduled (B-24). A stored cancel is the idle
+  // end's own marker, so it is not due again (D:186).
   private idleAt() {
     const r = this.r;
-    if (r.end || r.moves.length || r.bot.at !== null) return Number.POSITIVE_INFINITY;
+    if (r.end || r.moves.length || r.bot.at !== null || r.cancel) return Number.POSITIVE_INFINITY;
     return r.status === 'open' ? r.createdAt + DAY : (r.activeAt as number) + preset(r).initialMs;
   }
 
@@ -503,9 +765,10 @@ export class GameRoom extends DurableObject<Env> {
     const flag = r.since ? r.since.at + r.left[r.since.seat] : inf;
     const bot = r.status === 'active' ? (r.bot.at ?? inf) : inf;
     const viewers = this.viewerDue ? this.viewerAt + VIEWER_REPORT : inf;
-    const result = r.end?.state === 'pending' ? (r.retry?.at ?? inf) : inf;
+    const retry = r.retry?.at ?? inf; // the pending join's or result's attempt; the two never overlap (D:96)
+    const rematch = r.rematch?.until ?? inf;
     const hub = r.hub?.due ? r.hub.at : inf;
-    return Math.min(this.idleAt(), flag, bot, viewers, result, hub, r.end?.purgeAt ?? inf);
+    return Math.min(this.idleAt(), flag, bot, viewers, retry, rematch, hub, r.end?.purgeAt ?? inf);
   }
 
   // The record, then the alarm for its earliest due item; `sync` waits until the write is durable (P:133).
@@ -528,9 +791,15 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   // Only to this room's own sockets (S-10).
-  private broadcast(msg: RoomOut, to = (_: Att) => true) {
+  private broadcast(msg: RoomOut | undefined, to = (_: Att) => true) {
+    if (!msg) return; // a room purged during the state's read
     const text = JSON.stringify(msg);
     for (const [ws, a] of this.sockets(Date.now())) if (to(a)) ws.send(text);
+  }
+
+  // A refusal to one user's sockets (T7-T11, rematch; S-8).
+  private tell(uid: number, error: db.Refusal) {
+    this.broadcast({ t: 'error', error, message: REFUSED[error] }, (a) => a.uid === uid);
   }
 
   private viewers(now?: number) {
@@ -550,9 +819,7 @@ export class GameRoom extends DurableObject<Env> {
     this.viewerAt = now;
     this.viewerDue = false;
     const sent = this.env.HUB.getByName('hub').report({ game: this.r.id, viewers: this.viewers() });
-    this.ctx.waitUntil(
-      sent.catch((err: unknown) => log('error', { source: 'room', kind: 'viewers', ...errorFields(err) })),
-    );
+    this.ctx.waitUntil(sent.catch(logged('room', 'viewers')));
   }
 
   // The per-socket token bucket (P:152): a burst of 10, 5 a second; ten drops in a row close with 1008.
@@ -571,6 +838,28 @@ export class GameRoom extends DurableObject<Env> {
     else fault(ws, 'rate', 'Too many messages');
     return false;
   }
+}
+
+// A new game, for create and rematch (P:129, P:133): the room first, then the admitting insert of its row. A row with
+// the same seats found after a failed insert is a lost acknowledgement (D:312). `refused` names each refused user;
+// `unknown` means the row may exist, and the room's idle end updates it (D:314). It lives here, not in games.ts, so
+// room.ts and games.ts import no values from each other.
+type Made = { id: DurableObjectId; refused?: Map<number, db.Refusal>; unknown?: true };
+export async function newGame(env: Env, g: Omit<Init, 'unrated'>): Promise<Made> {
+  const limit = (await settings(env.DB)).game_limit;
+  const now = Date.now();
+  const i: Init = { ...g, unrated: byId.get(g.variant)?.status === 'hidden' }; // B-19, D:402
+  const id = env.ROOMS.newUniqueId();
+  if (!(await env.ROOMS.get(id).init(i))) return { id, unknown: true }; // a fresh id holds no other record
+  const humans = i.seats.filter((u) => u !== null);
+  const row = { id: id.toString(), ...created(i, levelRating(i)) };
+  const wrote = await db.createGame(env.DB, row, humans, limit, now).catch(logged('games', 'insert', { game: row.id }));
+  if (wrote) return { id };
+  const read = await db
+    .admitted(env.DB, row.id, humans, humans, limit, now)
+    .catch(logged('games', 'read', { game: row.id }));
+  if (!read) return { id, unknown: true };
+  return read.row?.p1 === row.p1 && read.row?.p2 === row.p2 ? { id } : { id, refused: read.refused };
 }
 
 // A socket's attachment is {uid, exp} (4.2 Sockets); anything but an upgrade is unknown here. The Hub uses it too.

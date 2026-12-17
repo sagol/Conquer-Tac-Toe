@@ -4,7 +4,7 @@ import { chooseMove } from 'engine/bot/policy';
 import { search } from 'engine/bot/search';
 import { byId } from 'engine/games';
 import { find, replay, seedFor } from 'engine/play';
-import { errorFields, log } from './http.ts';
+import { errorFields, log, logged } from './http.ts';
 import type { GameRoom, Rec } from './room.ts';
 
 export async function botTurn(room: GameRoom, now: number) {
@@ -65,7 +65,7 @@ export async function botTurn(room: GameRoom, now: number) {
     log('error', { source: 'bot', kind: 'fallback', ...fields });
     return store({ seq, move, fallback: true });
   } catch (err) {
-    log('error', { source: 'bot', kind: 'fallback_failed', ...fields, ...errorFields(err) });
+    logged('bot', 'fallback_failed', fields)(err);
     return room.abort(null, now); // a bot failure never leaves a game hanging (T19)
   }
 }

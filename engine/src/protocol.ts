@@ -62,7 +62,7 @@ export type RoomOut =
       status: Status;
       seq: number;
       result?: Result;
-      rematch?: { by: Seat; until: number };
+      rematch?: { by?: Seat; until: number };
     }
   | { t: 'moved'; seq: number; move: string; clocks: Clocks; result?: Result }
   | { t: 'ended'; result: Result }

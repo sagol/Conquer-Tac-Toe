@@ -17,14 +17,23 @@ export const errorFields = (err: unknown) =>
 export const fail = (c: Context, status: ContentfulStatusCode, error: string, message: string, extra = {}) =>
   c.json({ error, message, ...extra }, status);
 
-// JSON.parse that answers undefined instead of throwing.
-export function parse(text: string): unknown {
+// A catch handler: logs the error with its source, kind and any other fields, and answers undefined.
+export const logged =
+  (source: string, kind: string, extra = {}) =>
+  (err: unknown) =>
+    log('error', { source, kind, ...extra, ...errorFields(err) });
+
+// fn's value, or undefined when it throws.
+export function attempt<T>(fn: () => T): T | undefined {
   try {
-    return JSON.parse(text);
+    return fn();
   } catch {
     return undefined;
   }
 }
+
+// JSON.parse that answers undefined instead of throwing.
+export const parse = (text: string): unknown => attempt(() => JSON.parse(text));
 
 // Request bodies (spec 3): a JSON object, or undefined. The 4 KB cap applies to every route (index.ts, bodyLimit).
 export async function readJson(c: Context<App>) {
