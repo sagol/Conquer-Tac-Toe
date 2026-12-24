@@ -279,3 +279,20 @@ const BLOCKED =
   'SELECT EXISTS (SELECT 1 FROM blocks WHERE (user_id = ?1 AND blocked_id = ?2) OR (user_id = ?2 AND blocked_id = ?1)) AS b';
 export const blocked = async (db: D1Database, a: number, b: number) =>
   (await sql(db, BLOCKED, a, b).first<{ b: number }>())?.b === 1;
+
+// The Hub's reads (M7). The user's open and active games in either seat, on migration 0004's indexes.
+const SEATED = `SELECT id FROM games WHERE p1 = ?1 AND status IN ('open', 'active')
+  UNION SELECT id FROM games WHERE p2 = ?1 AND status IN ('open', 'active')`;
+export const seated = async (db: D1Database, uid: number) =>
+  (await sql(db, SEATED, uid).all<{ id: string }>()).results.map((row) => row.id);
+
+// Users for the online list: handle, setting and the PvP rating of the variant they were last rated in, the row with
+// the pool's highest seq. A deleted or banned user, or one without a live session, has no row.
+type Profile = Pick<SeatRow, 'id' | 'handle' | 'r' | 'rd' | 'vol' | 'season'> & { show_online: number };
+const PROFILES = `SELECT u.id, u.handle, u.show_online, r.season, r.r, r.rd, r.vol
+  FROM users u LEFT JOIN ratings r ON r.rowid =
+    (SELECT rowid FROM ratings WHERE user_id = u.id AND pool = 'pvp' ORDER BY seq DESC LIMIT 1)
+  WHERE u.id IN (SELECT value FROM json_each(?1)) AND u.deleted_at IS NULL AND COALESCE(u.banned_until, 0) <= ?2
+    AND EXISTS (SELECT 1 FROM sessions WHERE user_id = u.id AND expires_at > ?2)`;
+export const profiles = async (db: D1Database, ids: number[], now: number) =>
+  (await sql(db, PROFILES, JSON.stringify(ids), now).all<Profile>()).results;

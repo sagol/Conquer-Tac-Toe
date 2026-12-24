@@ -15,7 +15,7 @@ import { getSettings, putSettings, settings } from './settings.ts';
 export { Hub } from './hub.ts';
 export { GameRoom } from './room.ts';
 
-export type App = { Bindings: Env; Variables: { user: db.Session; admin: string } };
+export type App = { Bindings: Env; Variables: { user: db.Session; admin: string; at: number } };
 export type Limit = 'AUTH_LIMIT' | 'API_LIMIT' | 'WS_IP_LIMIT' | 'WS_USER_LIMIT' | 'HANDLE_LIMIT';
 
 const ipLimit = (name: Limit) => limit(name, (c) => c.req.header('cf-connecting-ip') ?? 'local');
@@ -75,8 +75,10 @@ const unrouted = (c: Context<App>) => !matchedRoutes(c).some((route) => route.me
 const UNGATED = ['/api/health', '/api/admin/*', '/api/auth/logout'];
 const EXEMPT = [...UNGATED, '/api/auth/google', '/api/auth/google/callback', '/api/auth/dev'];
 const signedIn = (name: Limit) => except([...EXEMPT, unrouted], auth.session, auth.notBanned, userLimit(name));
-const upgradeOnly = async (c: Context<App>, next: Next) =>
-  isUpgrade(c) ? next() : fail(c, 426, 'upgrade_required', 'Expected a WebSocket upgrade');
+const upgradeOnly = async (c: Context<App>, next: Next) => {
+  c.set('at', Date.now()); // before the checks below, so the object can refuse an upgrade they passed too long ago
+  return isUpgrade(c) ? next() : fail(c, 426, 'upgrade_required', 'Expected a WebSocket upgrade');
+};
 app.use('/api/auth/*', except('/api/auth/logout', ipLimit('AUTH_LIMIT')));
 app.use('/api/*', except(UNGATED, gate), signedIn('API_LIMIT'));
 app.use('/ws/*', except(unrouted, upgradeOnly, ipLimit('WS_IP_LIMIT')), gate, signedIn('WS_USER_LIMIT'));
@@ -92,13 +94,14 @@ app.get('/api/handles', userLimit('HANDLE_LIMIT'), auth.handles);
 app.post('/api/games', games.create);
 app.post('/api/games/:id/join', games.join);
 
-// Upgrades (spec 2.3): the object gets the user and session expiry in headers that replace any client value; it has
-// no public route. Its answer, a 101 or a refusal, is copied with the object's headers so the global no-store can
-// be added to it.
+// Upgrades (spec 2.3): the object gets the user, the session expiry and the time of the checks in headers that replace
+// any client value; it has no public route. Its answer, a 101 or a refusal, is copied with the object's headers so the
+// global no-store can be added to it.
 async function forward(c: Context<App>, stub: DurableObjectStub) {
   const headers = new Headers(c.req.raw.headers);
   headers.set('x-conquer-uid', String(c.get('user').id));
   headers.set('x-conquer-exp', String(c.get('user').expires_at));
+  headers.set('x-conquer-at', String(c.get('at')));
   const res = await stub.fetch(new Request(c.req.raw, { headers }));
   return new Response(res.body, res);
 }
