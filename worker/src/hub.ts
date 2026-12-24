@@ -19,6 +19,7 @@ const WAIT = 5_000; // for the calls of one alarm run
 const PAGE = 200; // games in one page of the reconcile (P:888)
 const TOP = 50; // names on the online list
 const AFTER = 3_600_000; // how long a finished game's seats are taken to be still there, for say and rematch
+const HERE = 'hub'; // the `room` of a revoke's stored call to the Hub's own sockets
 
 // A room's report (5.1): its counts, best-effort, or an acknowledged one, kept as the game's lobby entry. An end's `at`
 // is the time its result was applied, which the reconcile reads (P:888).
@@ -34,7 +35,8 @@ type User = { top: ReturnType<typeof player> | null; at: number }; // `top`: sho
 type Call = { room: string; uid: number; tries: number };
 type Run = { T: number; R: number; cursor: [number, string]; end: boolean };
 
-// `calls`: a room's revoke(uid), its reapply() for uid 0, or a logout to finish, its `room` being s:<session hash>.
+// `calls`: a room's revoke(uid), its reapply() for uid 0, the Hub's own refresh(uid), its `room` being HERE, or a logout
+// to finish, its `room` being s:<session hash>.
 const TABLES = `CREATE TABLE IF NOT EXISTS ended (id TEXT PRIMARY KEY, at INTEGER NOT NULL, lost INTEGER NOT NULL, p1 INTEGER, p2 INTEGER) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS ended_at ON ended (at, id);
   CREATE TABLE IF NOT EXISTS calls (room TEXT, uid INTEGER, at INTEGER NOT NULL, tries INTEGER NOT NULL, PRIMARY KEY (room, uid)) WITHOUT ROWID;
@@ -187,15 +189,17 @@ export class Hub extends DurableObject<Env> {
     this.games.set(e.game, e);
   }
 
-  // The entry goes; its row waits 31 days for a reconcile, and one under way is owed the call at once (P:888).
+  // The entry goes; its row waits 31 days for a reconcile, and one under way is owed the call at once (P:888). Nothing
+  // is awaited in between, or a late report let in there would find the entry and store it again.
   private async end({ game, at, lost, seats }: Entry) {
-    await this.store(() => {
+    const stored = this.store(() => {
       this.kv.delete(`game:${game}`);
       const run = this.run();
       const news = this.sql.exec(ENDED, game, at, +lost, ...seats).toArray().length;
       if (news && run && run.T <= at && at < run.R) this.owe([game], 0, Date.now());
     });
     this.games.delete(game);
+    await stored;
   }
 
   // Calls owed
@@ -207,14 +211,14 @@ export class Hub extends DurableObject<Env> {
     return this.call({ room, uid, tries: 0 });
   }
 
-  // Closes the user's sockets here and in their games' rooms (P:226). The rooms are called at once, for a second at
-  // most, and once more from the alarm in 10 s, by when no upgrade checked before the revoke is still accepted.
+  // Closes the user's sockets here and in their games' rooms (P:226): at once, waiting a second at most for the rooms,
+  // and once more from the alarm in 10 s, by when no upgrade checked before the revoke is still accepted.
   async revoke(uid: number): Promise<true> {
     this.refresh(uid);
     const rooms = new Set(await db.seated(this.env.DB, uid));
     for (const e of this.games.values()) if (e.seats.includes(uid)) rooms.add(e.game);
     for (const { id } of this.sql.exec<{ id: string }>(LATELY, Date.now() - AFTER, uid)) rooms.add(id);
-    if (!rooms.size) return true;
+    rooms.add(HERE);
     await this.store(() => this.owe(rooms, uid, Date.now() + 2 * FRESH));
     const calls = [...rooms].slice(0, CALLS).map((id) => this.make(id, uid).catch(logged('hub', 'revoke')));
     await within(1_000, Promise.all(calls));
@@ -226,6 +230,10 @@ export class Hub extends DurableObject<Env> {
     if (room.startsWith('s:')) {
       await db.endSession(this.env.DB, room.slice(2)).run();
       return this.revoke(uid);
+    }
+    if (room === HERE) {
+      this.refresh(uid);
+      return true;
     }
     const stub = this.env.ROOMS.get(this.env.ROOMS.idFromString(room));
     return uid ? stub.revoke(uid) : stub.reapply();
@@ -246,14 +254,15 @@ export class Hub extends DurableObject<Env> {
     return true;
   }
 
-  // The one way to write a row that needs the alarm: both are one commit (5.2).
-  private async store(write: () => unknown) {
+  // The one way to write a row that needs the alarm: both are one commit (5.2). Not async: a write or an alarm that
+  // fails throws here, with nothing stored.
+  private store(write: () => unknown) {
     let armed: Promise<void> | undefined;
     this.ctx.storage.transactionSync(() => {
       write();
       armed = this.arm();
     });
-    await armed;
+    return armed;
   }
 
   // The alarm for the earliest thing owed, read from storage as it is now: a page of the reconcile, a call, the oldest
