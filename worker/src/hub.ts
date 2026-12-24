@@ -45,7 +45,8 @@ const ENDED = `INSERT INTO ended VALUES (?, ?, ?, ?, ?)
   ON CONFLICT (id) DO UPDATE SET at = excluded.at, lost = excluded.lost WHERE excluded.at > at RETURNING id`;
 const GONE = 'SELECT 1 FROM ended WHERE id = ?';
 const LATELY = 'SELECT id FROM ended WHERE at > ? AND ? IN (p1, p2)';
-const DUE = `SELECT room, uid, tries FROM calls WHERE at <= ? ORDER BY room LIKE 's:%' DESC, uid = 0, at LIMIT ${CALLS}`;
+const DUE = `SELECT room, uid, tries FROM calls WHERE at <= ?
+  ORDER BY room LIKE 's:%' DESC, room = '${HERE}' DESC, uid = 0, at LIMIT ${CALLS}`;
 const OWED = `SELECT (SELECT MIN(at) FROM calls) AS call,
   (SELECT MIN(at) FROM (SELECT MIN(at) AS at FROM ended UNION ALL SELECT MIN(at) FROM actions)) AS row`;
 const PAGED = `SELECT id, at FROM ended WHERE (at, id) > (?, ?) AND at < ? ORDER BY at, id LIMIT ${PAGE}`;
