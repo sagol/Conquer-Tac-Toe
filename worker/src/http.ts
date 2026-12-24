@@ -17,11 +17,22 @@ export const errorFields = (err: unknown) =>
 export const fail = (c: Context, status: ContentfulStatusCode, error: string, message: string, extra = {}) =>
   c.json({ error, message, ...extra }, status);
 
+// The same from an object's fetch.
+export const refuse = (status: number, error: string, message: string) => Response.json({ error, message }, { status });
+
 // A catch handler: logs the error with its source, kind and any other fields, and answers undefined.
 export const logged =
   (source: string, kind: string, extra = {}) =>
   (err: unknown) =>
     log('error', { source, kind, ...extra, ...errorFields(err) });
+
+// The promise's value, or undefined once `ms` have passed; what it waits for goes on. For calls between objects, so
+// one that hangs does not hold the alarm that made it. The timer goes with the answer: one left keeps an object awake.
+export const within = <T>(ms: number, p: Promise<T>) =>
+  new Promise<T | undefined>((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    p.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 
 // fn's value, or undefined when it throws.
 export function attempt<T>(fn: () => T): T | undefined {

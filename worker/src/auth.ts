@@ -5,7 +5,7 @@ import { base64url, createRemoteJWKSet, jwtVerify } from 'jose';
 import { JWT, verifyAccess } from './admin.ts';
 import * as db from './db.ts';
 import { generate, u32 } from './handles.ts';
-import { fail, log, readJson } from './http.ts';
+import { fail, log, logged, readJson } from './http.ts';
 import type { App } from './index.ts';
 import { settings } from './settings.ts';
 
@@ -169,14 +169,12 @@ export async function devLogin(c: Context<App>) {
   return c.json(me(user));
 }
 
-// POST /api/auth/logout: the Hub closes the user's sockets first (4.2 Revocation); if it fails the session stays and
-// the client retries.
+// POST /api/auth/logout: the Hub deletes the session and closes the user's sockets, and repeats both until they are
+// done (4.2 Revocation); until then the answer is 503 and the client may retry.
 export async function logout(c: Context<App>) {
   const { id: uid, id_hash } = c.get('user');
-  const stub = c.env.HUB.getByName('hub');
-  const revoked = await stub.revoke(uid).catch(() => false);
-  if (!revoked) return fail(c, 503, 'unavailable', 'Try again');
-  await db.endSession(c.env.DB, id_hash).run();
+  const done = await c.env.HUB.getByName('hub').logout(uid, id_hash).catch(logged('me', 'logout'));
+  if (!done) return fail(c, 503, 'unavailable', 'Try again');
   deleteCookie(c, 'sid', COOKIE);
   log('logout', { uid });
   return c.body(null, 204);
@@ -211,5 +209,9 @@ export async function putMe(c: Context<App>) {
   if (user === 0) return fail(c, 409, 'taken', 'Handle taken');
   // No row: the handle is no live offer to this account, or the account was deleted meanwhile.
   if (!user && values.handle) return fail(c, 400, 'not_offered', 'Pick an offered handle');
-  return user ? c.json(me(user)) : fail(c, 401, 'unauthorized', 'Sign in first');
+  if (!user) return fail(c, 401, 'unauthorized', 'Sign in first');
+  // What the online list shows of the user changed: their Hub sockets reconnect and read it (4.2).
+  if ('show_online' in values || values.handle)
+    c.executionCtx.waitUntil(c.env.HUB.getByName('hub').refresh(user.id).catch(logged('me', 'refresh')));
+  return c.json(me(user));
 }
