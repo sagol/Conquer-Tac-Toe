@@ -7,28 +7,30 @@ import { current, START, seasonOf } from 'engine/rating';
 import { botTurn } from './bot.ts';
 import * as db from './db.ts';
 import { apply, created, type Deltas } from './finish.ts';
-import { attempt, log, logged } from './http.ts';
+import { attempt, log, logged, refuse, within } from './http.ts';
 import { settings } from './settings.ts';
 
 // GameRoom (plan 4.1, 4.2; M6 design note), one per game and the only authority on its board, clocks and result. It
 // keeps one record under one key, stored before anything it changes is sent, and writes its result to D1 (finish.ts)
 // and its open request, join and end to the Hub until acknowledged.
-const KEEP = 31 * DAY; // the final record's lifetime after the result (P:142)
+export const KEEP = 31 * DAY; // the final record's lifetime after the result (P:142), and the Hub's lists' (4.3)
 const FLOOR = 2_000; // an alarm run whose item threw or found its attempt in flight re-arms no earlier (section 4)
 // A lease (design section 4): the next attempt of a pending result or Hub report, 2 s doubling to 10 minutes, no limit.
-const lease = ({ tries }: { tries: number }, now: number) => ({
-  at: now + Math.min(FLOOR * 2 ** tries, 600_000),
+export const LONGEST = 600_000;
+export const lease = ({ tries }: { tries: number }, now: number) => ({
+  at: now + Math.min(FLOOR * 2 ** tries, LONGEST),
   tries: tries + 1,
 });
-const SOCKETS = 4; // per user and room (4.2 Sockets)
+const SOCKETS = 4; // per user and object (4.2 Sockets)
 const VIEWERS = 500;
-const VIEWER_REPORT = 5_000; // the Hub hears the viewer count at most this often (B-17)
+const VIEWER_REPORT = 5_000; // the Hub hears the viewer count and the move number at most this often (B-17)
+export const FRESH = 5_000; // the oldest Worker checks an upgrade is accepted on (M7 5.2)
 const REMATCH = 60_000; // the rematch window after a done game's application (P:142)
 export const EXPIRED = 4001; // the session's `exp` passed: sign in again (4.2 Messages)
 export const REVOKED = 4003; // revoke(uid): reconnect, and the Worker's session check decides (B-50)
 const utf8 = new TextEncoder();
 
-type Att = { uid: number; exp: number };
+export type Att = { uid: number; exp: number; seen?: number }; // `seen`: the Hub's, set by a socket's hello
 // The wire's result; winner null for a draw, abort or cancel; deltas once applied, per seat, null when unrated.
 type Result = { winner: Seat | null; reason: string; deltas?: Deltas };
 type Lease = { at: number; tries: number };
@@ -93,14 +95,13 @@ const preset = (g: Pick<Init, 'variant' | 'clock'>) =>
 const send = (ws: WebSocket, msg?: RoomOut) => {
   if (msg && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 };
-const fault = (ws: WebSocket, error: 'illegal' | 'forbidden' | 'rate', message: string) =>
+export const fault = (ws: WebSocket, error: 'illegal' | 'forbidden' | 'rate', message: string) =>
   send(ws, { t: 'error', error, message });
 
 export class GameRoom extends DurableObject<Env> {
   rec?: Rec;
   pos!: Position; // an active game's position, replayed from its moves (P:204)
   private broken = false; // the wake check failed: the next event ends the game "Rules updated" (P:140)
-  private buckets = new WeakMap<WebSocket, { n: number; at: number; drops: number }>(); // reset on wake (P:152)
   private viewerAt = Number.NEGATIVE_INFINITY;
   private viewerDue = false;
   private shown?: Promise<Map<number, db.SeatRow>>; // the seats' display, one shared read at a time (B-26)
@@ -199,35 +200,35 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   // T24, the Hub's reconcile after a D1 restore (P:684): the finishing path again. True once the result is applied or
-  // lost, and for a room with no result; false while an attempt is in flight or failed, and the Hub calls again.
+  // lost and the Hub has acknowledged its report, and for a room with no result; otherwise false, and the Hub calls
+  // again: an attempt in flight or failed, a report still due, a record that cannot be read.
   async reapply(): Promise<boolean> {
-    return !this.rec?.end || this.finish(Date.now());
+    if (this.unreadable) await this.load();
+    if (this.unreadable) return false;
+    if (!this.rec?.end) return true;
+    const done = await this.finish(Date.now());
+    if (this.rec.hub?.due) await this.save(); // with its alarm, which sends the report, should the last one be gone
+    return done && !this.rec.hub?.due;
   }
 
   // An upgrade the Worker forwarded after its checks, with the user and the session's expiry in headers (index.ts).
   async fetch(req: Request) {
-    if (!this.rec) return Response.json({ error: 'not_found', message: 'No such game' }, { status: 404 });
+    if (!this.rec) return refuse(404, 'not_found', 'No such game');
     if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 404 });
     const now = Date.now();
     await this.prelude(now);
-    const uid = Number(req.headers.get('x-conquer-uid'));
-    const limit = (message: string) => Response.json({ error: 'limit', message }, { status: 409 });
-    if (this.sockets(now).filter(([, a]) => a.uid === uid).length >= SOCKETS) return limit('Too many connections');
-    const viewer = this.seat(uid) === null;
-    if (viewer && this.viewers() >= VIEWERS) return limit('Too many viewers');
+    const viewer = this.seat(Number(req.headers.get('x-conquer-uid'))) === null;
+    if (viewer && this.viewers(now) >= VIEWERS) return refuse(409, 'limit', 'Too many viewers');
     const res = accept(this.ctx, req);
-    if (viewer && !this.r.end) await this.viewersChanged(now); // after the end viewers only get the state (section 7)
+    // After the end viewers only get the state (section 7).
+    if (res.webSocket && viewer && !this.r.end) await this.viewersChanged(now);
     return res;
   }
 
   async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) {
-    const size = typeof data === 'string' ? utf8.encode(data).length : data.byteLength;
-    if (size > 1024) return ws.close(1009, 'too big');
-    if (!this.take(ws)) return;
-    const { uid, exp } = ws.deserializeAttachment() as Att;
     const now = Date.now();
-    if (exp <= now) return ws.close(EXPIRED, 'expired');
-    if (!this.rec) return;
+    const uid = gate(ws, data, now)?.uid;
+    if (uid === undefined || !this.rec) return;
     await this.prelude(now);
     const msg = typeof data === 'string' ? parseRoom(data) : undefined;
     if (!msg) return fault(ws, 'illegal', 'Bad message');
@@ -350,9 +351,12 @@ export class GameRoom extends DurableObject<Env> {
       this.close('done', { winner: null, reason: 'Move limit' }, null, t); // B-31
     else if (next === this.botSeat()) this.schedule(t);
     else r.since = { seat: next, at: t };
+    const soon = t < this.viewerAt + VIEWER_REPORT;
+    this.viewerDue = soon && !r.end; // the count for the Hub goes with the alarm this save sets, or below
     await this.save();
     this.broadcast(this.moved(r.moves.length - 1)); // the ending move's `moved` before `ended` (B-12)
     if (r.end) await this.ended();
+    else if (!soon) this.reportViewers(t);
   }
 
   // Ends the game (T13-T19): stored, then `ended` to every socket, then the result's application.
@@ -632,17 +636,20 @@ export class GameRoom extends DurableObject<Env> {
     await this.save();
   }
 
-  // The Hub item (B-16): the due report, under its lease; only the alarm sends it, so the lease is its guard. The
-  // acknowledgement clears the slot only if it still holds the report sent: a newer one replaces the slot object.
+  // The Hub item (B-16): the due report, under its lease; only the alarm sends it, so the lease is its guard. It waits
+  // for the answer less than the shortest lease, so a Hub that hangs delays a bot's move once. The acknowledgement
+  // clears the slot only if it still holds the report sent: a newer one replaces the slot object.
   private async report(now: number) {
     const r = this.r;
     const h = r.hub;
     if (!h?.due || now < h.at) return;
     Object.assign(h, lease(h, now));
     await this.save();
+    const { id: game, variant, seats, mode, level, rating, opts } = r;
+    const counts = { move: r.moves.length, viewers: this.viewers(), lost: r.end?.state === 'lost' };
     const at = r.end?.appliedAt ?? r.createdAt;
-    const sent = { game: r.id, kind: h.due, variant: r.variant, seats: r.seats, at };
-    if ((await this.env.HUB.getByName('hub').report(sent)) === true && r.hub === h) {
+    const sent = { game, kind: h.due, variant, seats, at, mode, level, rating, opts, ...counts };
+    if ((await within(1_000, this.env.HUB.getByName('hub').report(sent))) === true && r.hub === h) {
       h.due = null;
       await this.save();
     }
@@ -655,15 +662,11 @@ export class GameRoom extends DurableObject<Env> {
 
   private async hello(ws: WebSocket, seat: Seat | null, now: number) {
     const r = this.r;
-    // The bot's first move waits for the human's hello; bot.at records that it happened (B-24).
-    const first = r.status === 'active' && !r.moves.length && r.bot.at === null && !r.bot.tries;
-    if (seat !== null && first && this.pos.turn() === this.botSeat()) {
-      this.schedule(now);
-      await this.save();
-    }
-    // An open request reaches the lobby once its creator's socket says hello, retried until acknowledged (P:120).
-    if (seat === 0 && r.status === 'open' && !r.hub) {
-      r.hub = { due: 'open', at: now, tries: 0 };
+    // A seat's first hello puts the open request, or the game created active, on the lobby, retried until acknowledged
+    // (P:120); init() would report a game the admission then refuses. A bot that opens starts now (B-24).
+    if (seat !== null && !r.end && !r.hub) {
+      r.hub = { due: r.status === 'open' ? 'open' : 'join', at: now, tries: 0 };
+      if (r.status === 'active' && !r.moves.length && this.pos.turn() === this.botSeat()) this.schedule(now);
       await this.save();
     }
     const state = await this.state(seat !== null); // a seat's hello re-reads its message setting (D-31)
@@ -686,17 +689,13 @@ export class GameRoom extends DurableObject<Env> {
     const r = this.rec;
     if (!r) return;
     const season = seasonOf(Date.now());
-    const player = (uid: number | null) => {
-      if (uid === null) {
-        if (r.mode !== 'bot' || !r.level) return null; // an open request's empty seat
-        return { name: BOT_NAMES[r.level - 1], rating: r.rating ?? 0, level: r.level };
-      }
-      const row = shown.get(uid);
-      const p = row ? current(row, season) : START;
-      return { name: row?.handle ?? '', rating: Math.round(p.r), ...(p.rd > 110 && { provisional: true }), uid };
+    const name = (uid: number | null) => {
+      if (uid !== null) return player(uid, shown.get(uid), season);
+      if (r.mode !== 'bot' || !r.level) return null; // an open request's empty seat
+      return { name: BOT_NAMES[r.level - 1], rating: r.rating ?? 0, level: r.level };
     };
     const { variant, opts, moves, status } = r;
-    const seats = [player(r.seats[0]), player(r.seats[1])] as const;
+    const seats = [name(r.seats[0]), name(r.seats[1])] as const;
     const result = r.end && { result: r.end.result };
     const w = r.rematch;
     const rematch = w && { rematch: { until: w.until, ...(w.offer !== null && { by: w.offer }) } }; // D:399
@@ -771,23 +770,15 @@ export class GameRoom extends DurableObject<Env> {
     return Math.min(this.idleAt(), flag, bot, viewers, retry, rematch, hub, r.end?.purgeAt ?? inf);
   }
 
-  // The record, then the alarm for its earliest due item; `sync` waits until the write is durable (P:133).
+  // The record and the alarm for its earliest due item, issued in one step, so a reset leaves both or neither;
+  // `sync` waits until the write is durable (P:133).
   async save(sync = false) {
-    await this.ctx.storage.put('room', this.rec);
-    await this.ctx.storage.setAlarm(this.due());
+    await Promise.all([this.ctx.storage.put('room', this.rec), this.ctx.storage.setAlarm(this.due())]);
     if (sync) await this.ctx.storage.sync();
   }
 
-  // Open sockets with their attachments; with `now`, a socket whose session expired is closed and left out (B-18).
-  private sockets(now?: number): [WebSocket, Att][] {
-    const out: [WebSocket, Att][] = [];
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      const a = ws.deserializeAttachment() as Att;
-      if (now !== undefined && a.exp <= now) ws.close(EXPIRED, 'expired');
-      else out.push([ws, a]);
-    }
-    return out;
+  private sockets(now?: number) {
+    return open(this.ctx, now);
   }
 
   // Only to this room's own sockets (S-10).
@@ -806,7 +797,8 @@ export class GameRoom extends DurableObject<Env> {
     return this.sockets(now).filter(([, a]) => this.seat(a.uid) === null).length;
   }
 
-  // Viewer counts (B-17): to every socket at once, to the Hub at most every 5 s, the last change sent from the alarm.
+  // The viewer count (B-17): to every socket at once, to the Hub with the move number (play()) at most every 5 s, the
+  // last change sent from the alarm.
   private async viewersChanged(now: number) {
     this.broadcast({ t: 'viewers', n: this.viewers(now) }); // expired sockets closed before the count
     if (now >= this.viewerAt + VIEWER_REPORT) return this.reportViewers(now);
@@ -818,25 +810,8 @@ export class GameRoom extends DurableObject<Env> {
   private reportViewers(now: number) {
     this.viewerAt = now;
     this.viewerDue = false;
-    const sent = this.env.HUB.getByName('hub').report({ game: this.r.id, viewers: this.viewers() });
-    this.ctx.waitUntil(sent.catch(logged('room', 'viewers')));
-  }
-
-  // The per-socket token bucket (P:152): a burst of 10, 5 a second; ten drops in a row close with 1008.
-  private take(ws: WebSocket) {
-    const now = Date.now();
-    const b = this.buckets.get(ws) ?? { n: 10, at: now, drops: 0 };
-    this.buckets.set(ws, b);
-    b.n = Math.min(10, b.n + ((now - b.at) * 5) / 1000);
-    b.at = now;
-    if (b.n >= 1) {
-      b.n -= 1;
-      b.drops = 0;
-      return true;
-    }
-    if (++b.drops >= 10) ws.close(1008, 'rate');
-    else fault(ws, 'rate', 'Too many messages');
-    return false;
+    const counts = { game: this.r.id, viewers: this.viewers(), move: this.r.moves.length };
+    this.ctx.waitUntil(this.env.HUB.getByName('hub').report(counts).catch(logged('room', 'viewers')));
   }
 }
 
@@ -862,12 +837,58 @@ export async function newGame(env: Env, g: Omit<Init, 'unrated'>): Promise<Made>
   return read.row?.p1 === row.p1 && read.row?.p2 === row.p2 ? { id } : { id, refused: read.refused };
 }
 
-// A socket's attachment is {uid, exp} (4.2 Sockets); anything but an upgrade is unknown here. The Hub uses it too.
+// What the Hub shares with the room, from here on (4.2 Sockets, Messages).
+// Open sockets, all or one user's, with their attachments; with `now`, a socket whose session expired is closed and
+// left out (B-18).
+export function open(ctx: DurableObjectState, now?: number, uid?: number) {
+  const out: [WebSocket, Att][] = [];
+  for (const ws of ctx.getWebSockets(uid?.toString())) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    const a = ws.deserializeAttachment() as Att;
+    if (now !== undefined && a.exp <= now) ws.close(EXPIRED, 'expired');
+    else out.push([ws, a]);
+  }
+  return out;
+}
+
+// A message's checks: the socket is still open, since one closed here goes on delivering until its client answers the
+// close, which a revoked one need not do; its size, the socket's token bucket (P:152: a burst of 10, 5 a second; ten
+// drops in a row close with 1008) and the session's expiry. The attachment, or undefined for a message that goes no
+// further.
+const buckets = new WeakMap<WebSocket, { n: number; at: number; drops: number }>(); // a wake makes new socket objects
+export function gate(ws: WebSocket, data: string | ArrayBuffer, now: number): Att | undefined {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  const size = typeof data === 'string' ? utf8.encode(data).length : data.byteLength;
+  if (size > 1024) return void ws.close(1009, 'too big');
+  const b = buckets.get(ws) ?? { n: 10, at: now, drops: 0 };
+  buckets.set(ws, b);
+  b.n = Math.min(10, b.n + ((now - b.at) * 5) / 1000);
+  b.at = now;
+  if (b.n < 1) return void (++b.drops < 10 ? fault(ws, 'rate', 'Too many messages') : ws.close(1008, 'rate'));
+  b.n -= 1;
+  b.drops = 0;
+  const a = ws.deserializeAttachment() as Att;
+  return a.exp > now ? a : void ws.close(EXPIRED, 'expired');
+}
+
+// An upgrade the Worker forwarded: 404 for anything else, 503 when the Worker's checks are too old, since a revoke for
+// a session deleted meanwhile may have come and gone (M7 5.2), and 409 for a user's fifth socket here. The attachment
+// is {uid, exp}, the tag the uid.
 export function accept(ctx: DurableObjectState, req: Request) {
   if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 404 });
-  const [client, server] = Object.values(new WebSocketPair());
-  ctx.acceptWebSocket(server);
   const header = (name: string) => Number(req.headers.get(`x-conquer-${name}`));
-  server.serializeAttachment({ uid: header('uid'), exp: header('exp') });
+  const [now, uid] = [Date.now(), header('uid')];
+  if (now - header('at') > FRESH) return refuse(503, 'unavailable', 'Try again');
+  if (open(ctx, now, uid).length >= SOCKETS) return refuse(409, 'limit', 'Too many connections');
+  const [client, server] = Object.values(new WebSocketPair());
+  ctx.acceptWebSocket(server, [String(uid)]);
+  server.serializeAttachment({ uid, exp: header('exp') });
   return new Response(null, { status: 101, webSocket: client });
 }
+
+// A user as the wire shows them: the current rating, rounded; without a row no name and the starting rating.
+type Rated = Parameters<typeof current>[0] & { handle: string };
+export const player = (uid: number, row: Rated | undefined, season: number) => {
+  const p = row ? current(row, season) : START;
+  return { name: row?.handle ?? '', rating: Math.round(p.r), ...(p.rd > 110 && { provisional: true }), uid };
+};

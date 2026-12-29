@@ -84,7 +84,6 @@ export type HubOut =
       t: 'lobbyDelta';
       put: readonly (OpenRequest | LiveGame)[];
       drop: readonly string[];
-      online?: number;
       playing?: Readonly<Record<string, number>>;
     }
   | { t: 'notification'; id: number; kind: string; data: string; at: number }

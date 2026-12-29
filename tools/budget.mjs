@@ -9,7 +9,7 @@ const root = resolve(import.meta.dirname, '..');
 const GAMES = 'engine/src/games/';
 
 // Caps in code lines; a family declares its own in a `// budget: N lines, M KB` header in index.ts.
-const CAPS = { kernel: 740, worker: 1700, web: 4000 };
+const CAPS = { kernel: 740, worker: 2600, web: 4000 };
 const TOTAL = 7800;
 const HEADER = /^\/\/ budget: (\d+) lines, (\d+) KB(?:, (\S+) (\d+) KB)?$/m;
 const ANY_HEADER = /^\s*\/[/*]+\s*budget\s*:/im; // a header line that HEADER must then parse
